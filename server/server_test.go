@@ -145,6 +145,11 @@ func TestCreateWriteQuery(t *testing.T) {
 		t.Errorf("table list: %v", list.Tables)
 	}
 
+	// A rollup added later shows up on the table.
+	if status := h.call(http.MethodPost, "/tables/events/rollups", `{"name": "by_qty", "dims": ["qty"], "measures": ["price"]}`, &table); status != http.StatusCreated || len(table.Rollups) != 2 {
+		t.Errorf("add rollup: status %d, %d rollups", status, len(table.Rollups))
+	}
+
 	// Compaction merges the three small segments and queries still agree.
 	h.srv.compactAll(context.Background())
 	h.call(http.MethodGet, "/tables/events", "", &table)
@@ -170,6 +175,8 @@ func TestErrors(t *testing.T) {
 		{name: "bad column type", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "date"}]}`, status: http.StatusBadRequest, want: "not int64"},
 		{name: "bad sort key", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "int64"}], "sort_key": "b"}`, status: http.StatusBadRequest, want: "sort key"},
 		{name: "bad retention", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "string"}], "retention": {"column": "a", "unit": "s", "keep_seconds": 60}}`, status: http.StatusBadRequest, want: "must be an int64 column"},
+		{name: "duplicate rollup", method: http.MethodPost, path: "/tables/events/rollups", body: `{"name": "by_event", "dims": ["event"]}`, status: http.StatusBadRequest, want: "unique name"},
+		{name: "rollup on unknown table", method: http.MethodPost, path: "/tables/nope/rollups", body: `{"name": "r", "dims": ["event"]}`, status: http.StatusNotFound, want: "not found"},
 		{name: "sql syntax", method: http.MethodPost, path: "/query", body: "select from events", status: http.StatusBadRequest, want: "expected a column"},
 		{name: "unknown table", method: http.MethodPost, path: "/query", body: "select * from nope", status: http.StatusNotFound, want: "not found"},
 		{name: "unknown column", method: http.MethodPost, path: "/query", body: "select nope from events", status: http.StatusBadRequest, want: "unknown column"},

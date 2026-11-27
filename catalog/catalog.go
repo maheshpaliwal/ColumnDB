@@ -100,8 +100,12 @@ func (r *Retention) cutoff(now time.Time) int64 {
 // maxUploads bounds concurrent segment uploads in one append.
 const maxUploads = 8
 
-// ErrExists is returned when creating a table that is already there.
-var ErrExists = errors.New("already exists")
+var (
+	// ErrExists is returned when creating a table that is already there.
+	ErrExists = errors.New("already exists")
+	// ErrInvalid wraps a rejected definition (as opposed to a storage error).
+	ErrInvalid = errors.New("invalid definition")
+)
 
 func Key(table string) string { return "tables/" + table + "/manifest.json" }
 

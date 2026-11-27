@@ -119,7 +119,10 @@ type Meta struct {
 	// Rollups are this segment's pre-aggregations, each a small segment of
 	// its own.
 	Rollups []Meta `json:"rollups,omitempty"`
-	Key     string `json:"key,omitempty"`
+	// RollupSkipped names the table rollups that were tried for this
+	// segment and not stored because they would not have been smaller.
+	RollupSkipped []string `json:"rollup_skipped,omitempty"`
+	Key           string   `json:"key,omitempty"`
 	// Sorted is true when the rows are ordered by the table's sort key, which
 	// lets a range filter on that key be answered by binary search.
 	Sorted bool `json:"sorted,omitempty"`

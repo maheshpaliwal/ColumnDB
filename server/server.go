@@ -124,6 +124,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /tables", s.handleCreateTable)
 	mux.HandleFunc("GET /tables/{name}", s.handleTable)
 	mux.HandleFunc("POST /tables/{name}/rows", s.handleWrite)
+	mux.HandleFunc("POST /tables/{name}/rollups", s.handleAddRollup)
 	return mux
 }
 
@@ -322,6 +323,28 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleAddRollup defines a rollup on an existing table. Existing data is
+// filled in by compaction over the following passes.
+func (s *Server) handleAddRollup(w http.ResponseWriter, r *http.Request) {
+	body, err := s.body(w, r)
+	if err != nil {
+		s.fail(w, r, http.StatusBadRequest, err)
+		return
+	}
+	var rollup catalog.Rollup
+	if err := json.Unmarshal(body, &rollup); err != nil {
+		s.fail(w, r, http.StatusBadRequest, fmt.Errorf("decode request: %v", err))
+		return
+	}
+	name := r.PathValue("name")
+	if err := catalog.AddRollup(r.Context(), s.st, name, rollup); err != nil {
+		s.fail(w, r, statusOf(err), err)
+		return
+	}
+	s.eng.Invalidate(name)
+	s.handleTableNamed(w, r, name, http.StatusCreated)
+}
+
 func (s *Server) handleTable(w http.ResponseWriter, r *http.Request) {
 	s.handleTableNamed(w, r, r.PathValue("name"), http.StatusOK)
 }
@@ -507,7 +530,7 @@ func (s *Server) compactAll(ctx context.Context) {
 		}
 		if stats != (catalog.CompactStats{}) {
 			s.eng.Invalidate(table)
-			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted, "expired", stats.Expired, "orphans", stats.Orphans)
+			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted, "expired", stats.Expired, "orphans", stats.Orphans, "backfilled", stats.Backfilled)
 		}
 	}
 }
@@ -545,7 +568,7 @@ func statusOf(err error) int {
 	switch {
 	case errors.Is(err, objstore.ErrNotFound):
 		return http.StatusNotFound
-	case errors.Is(err, engine.ErrBadQuery):
+	case errors.Is(err, engine.ErrBadQuery), errors.Is(err, catalog.ErrInvalid):
 		return http.StatusBadRequest
 	case errors.Is(err, ingest.ErrFull):
 		return http.StatusTooManyRequests

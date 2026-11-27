@@ -10,6 +10,8 @@ import (
 	"coldb/segment"
 )
 
+const defaultBackfill = 4
+
 // CompactOptions control one compaction pass.
 type CompactOptions struct {
 	// TargetRows is the size compaction aims for. Segments below half of it
@@ -21,6 +23,9 @@ type CompactOptions struct {
 	// Grace is how long a replaced segment file is kept, so queries that
 	// began on an older manifest can finish. Default one minute.
 	Grace time.Duration
+	// BackfillSegments bounds how many existing segments get their missing
+	// rollups built in one pass. Default 4.
+	BackfillSegments int
 	// SweepOrphans also removes segment files that no manifest entry refers
 	// to, such as the uploads of a write whose commit failed. It lists every
 	// file of the table, so it is worth running only now and then.
@@ -37,6 +42,9 @@ type CompactStats struct {
 	Deleted int // replaced or expired files removed after the grace period
 	Expired int // segments dropped by the table's retention
 	Orphans int // unreferenced files removed by the sweep
+	// Backfilled counts existing segments that were given the rollups they
+	// were missing (or marked as not worth one).
+	Backfilled int
 }
 
 // Compact merges each shard's small segments into large sorted ones. The
@@ -57,6 +65,9 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 	}
 	if opts.OrphanGrace <= 0 {
 		opts.OrphanGrace = time.Hour
+	}
+	if opts.BackfillSegments <= 0 {
+		opts.BackfillSegments = defaultBackfill
 	}
 	var stats CompactStats
 	var err error
@@ -134,6 +145,10 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 			stats.Created += created
 			segs = segs[n:]
 		}
+	}
+	stats.Backfilled, err = backfillRollups(ctx, st, table, opts.BackfillSegments)
+	if err != nil {
+		return stats, err
 	}
 	if opts.SweepOrphans {
 		stats.Orphans, err = sweepOrphans(ctx, st, table, time.Now().Add(-opts.OrphanGrace))

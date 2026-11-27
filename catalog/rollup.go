@@ -3,8 +3,10 @@ package catalog
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -137,6 +139,116 @@ func buildRollup(schema segment.Schema, cols []segment.Column, r Rollup) (segmen
 	return outSchema, out, true
 }
 
+// AddRollup defines a new rollup on an existing table. New segments get it
+// at once; existing ones are filled in by later compaction passes, and
+// until then queries read those segments raw.
+func AddRollup(ctx context.Context, st objstore.Store, table string, r Rollup) error {
+	return update(ctx, st, table, func(cur *Manifest) error {
+		rollups := append(slices.Clone(cur.Rollups), r)
+		if err := validateRollups(cur.Schema, rollups); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		cur.Rollups = rollups
+		return nil
+	})
+}
+
+// writeRollup aggregates cols into one rollup and stores it. It returns nil
+// when the rollup would not be smaller than the data and so is not stored.
+func writeRollup(ctx context.Context, st objstore.Store, m *Manifest, cols []segment.Column, r Rollup, part int) (*segment.Meta, error) {
+	rs, rc, ok := buildRollup(m.Schema, cols, r)
+	if !ok {
+		return nil, nil
+	}
+	data, meta, err := segment.Build(rs, rc)
+	if err != nil {
+		return nil, err
+	}
+	meta.Name = r.Name
+	// Its own timestamped name, so the orphan sweep judges it by when it
+	// was written, not by the age of the segment it summarises.
+	meta.Key = fmt.Sprintf("%sp%04d-%x-%s.rollup.%s", segmentPrefix(m.Table), part, time.Now().Unix(), randomID(), r.Name)
+	if _, err := st.Put(ctx, meta.Key, data); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
+// missingRollups lists the table rollups a segment has neither stored nor
+// skipped.
+func missingRollups(m *Manifest, s *segment.Meta) []Rollup {
+	var missing []Rollup
+	for _, r := range m.Rollups {
+		stored := slices.ContainsFunc(s.Rollups, func(have segment.Meta) bool { return have.Name == r.Name })
+		if !stored && !slices.Contains(s.RollupSkipped, r.Name) {
+			missing = append(missing, r)
+		}
+	}
+	return missing
+}
+
+// backfillRollups builds missing rollups for up to limit existing segments.
+func backfillRollups(ctx context.Context, st objstore.Store, table string, limit int) (int, error) {
+	m, _, err := Load(ctx, st, table)
+	if err != nil {
+		return 0, err
+	}
+	done := 0
+	for i := range m.Segments {
+		s := &m.Segments[i]
+		missing := missingRollups(m, s)
+		if len(missing) == 0 {
+			continue
+		}
+		if done >= limit {
+			break
+		}
+		data, _, err := st.Get(ctx, s.Key)
+		if err != nil {
+			return done, fmt.Errorf("catalog: backfill %s: %w", s.Key, err)
+		}
+		cols, err := segment.ReadAll(data, *s)
+		if err != nil {
+			return done, err
+		}
+		var added []segment.Meta
+		var skipped []string
+		for _, r := range missing {
+			rmeta, err := writeRollup(ctx, st, m, cols, r, s.Partition)
+			if err != nil {
+				return done, err
+			}
+			if rmeta == nil {
+				skipped = append(skipped, r.Name)
+				continue
+			}
+			added = append(added, *rmeta)
+		}
+		found := false
+		err = update(ctx, st, table, func(cur *Manifest) error {
+			j := slices.IndexFunc(cur.Segments, func(c segment.Meta) bool { return c.Key == s.Key })
+			if j < 0 {
+				return errNoChange // compacted away in the meantime
+			}
+			found = true
+			cur.Segments[j].Rollups = append(cur.Segments[j].Rollups, added...)
+			cur.Segments[j].RollupSkipped = append(cur.Segments[j].RollupSkipped, skipped...)
+			return nil
+		})
+		if err != nil || !found {
+			for _, a := range added {
+				err = errors.Join(err, st.Delete(ctx, a.Key))
+			}
+			if err != nil {
+				return done, err
+			}
+			continue
+		}
+		done++
+	}
+	return done, nil
+}
+
 // writeSegment builds and stores one segment together with its rollups.
 func writeSegment(ctx context.Context, st objstore.Store, m *Manifest, cols []segment.Column, part int) (segment.Meta, error) {
 	data, meta, err := segment.Build(m.Schema, cols)
@@ -149,20 +261,15 @@ func writeSegment(ctx context.Context, st objstore.Store, m *Manifest, cols []se
 	// Rollups go first: once the segment file exists, everything it needs
 	// is already there.
 	for _, r := range m.Rollups {
-		rs, rc, ok := buildRollup(m.Schema, cols, r)
-		if !ok {
-			continue
-		}
-		rdata, rmeta, err := segment.Build(rs, rc)
+		rmeta, err := writeRollup(ctx, st, m, cols, r, part)
 		if err != nil {
 			return meta, err
 		}
-		rmeta.Name = r.Name
-		rmeta.Key = meta.Key + ".rollup." + r.Name
-		if _, err := st.Put(ctx, rmeta.Key, rdata); err != nil {
-			return meta, err
+		if rmeta == nil {
+			meta.RollupSkipped = append(meta.RollupSkipped, r.Name)
+			continue
 		}
-		meta.Rollups = append(meta.Rollups, rmeta)
+		meta.Rollups = append(meta.Rollups, *rmeta)
 	}
 	_, err = st.Put(ctx, meta.Key, data)
 	return meta, err

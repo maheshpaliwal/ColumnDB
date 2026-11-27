@@ -3,6 +3,7 @@ package catalog_test
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -291,5 +292,83 @@ func TestOrphanSweep(t *testing.T) {
 	}
 	if m := mustLoad(t, st); len(m.Garbage) != 6 || len(segmentFiles(t, st)) != 6+2+1 {
 		t.Errorf("after merge and sweep: %d garbage entries, %d files", len(m.Garbage), len(segmentFiles(t, st)))
+	}
+}
+
+func TestAddRollupBackfillsExistingSegments(t *testing.T) {
+	ctx := context.Background()
+	st := objstore.NewMem()
+	load(t, st, catalog.Options{SortKey: "ts"}, 12, 1000) // 12 segments, no rollups
+	eng := &engine.Engine{Store: st}
+	q := engine.Query{Table: "ev", GroupBy: []string{"event"}, Aggs: []engine.Agg{{Func: engine.Sum, Col: "price"}, {Func: engine.Count}}}
+	want, err := eng.Run(ctx, q)
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+
+	byEvent := catalog.Rollup{Name: "by_event", Dims: []string{"event"}, Measures: []string{"price"}}
+	if err := catalog.AddRollup(ctx, st, "ev", byEvent); err != nil {
+		t.Fatalf("add rollup: %v", err)
+	}
+	// Defined but not built yet: same answer, from raw rows.
+	got, err := eng.Run(ctx, q)
+	if err != nil || got.Stats.SegmentsFromRollup != 0 || !reflect.DeepEqual(got.Rows, want.Rows) {
+		t.Fatalf("before backfill: %+v, %v", got.Stats, err)
+	}
+
+	// Each pass fills in a bounded number of segments, and a half-filled
+	// table still answers correctly.
+	for pass, wantFilled := range []int{5, 5, 2, 0} {
+		stats, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100, BackfillSegments: 5})
+		if err != nil || stats != (catalog.CompactStats{Backfilled: wantFilled}) {
+			t.Fatalf("pass %d: %+v, %v", pass, stats, err)
+		}
+		got, err := eng.Run(ctx, q)
+		if err != nil || !reflect.DeepEqual(got.Rows, want.Rows) {
+			t.Errorf("pass %d: answer changed: %v, %v", pass, got, err)
+		}
+	}
+	got, err = eng.Run(ctx, q)
+	// Each batch holds a single event, so each rollup is one row.
+	if err != nil || got.Stats.SegmentsFromRollup != 12 || got.Stats.RowsScanned != 12 {
+		t.Errorf("after backfill: %+v, %v; want all 12 segments from the rollup", got.Stats, err)
+	}
+
+	// A rollup that would not shrink the data is tried once per segment
+	// and then left alone.
+	if err := catalog.AddRollup(ctx, st, "ev", catalog.Rollup{Name: "by_ts", Dims: []string{"ts"}}); err != nil {
+		t.Fatalf("add rollup: %v", err)
+	}
+	stats, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100, BackfillSegments: 100})
+	if err != nil || stats.Backfilled != 12 {
+		t.Errorf("useless rollup, first pass: %+v, %v", stats, err)
+	}
+	stats, err = catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100, BackfillSegments: 100})
+	if err != nil || stats.Backfilled != 0 {
+		t.Errorf("useless rollup, second pass: %+v, %v", stats, err)
+	}
+	m := mustLoad(t, st)
+	if s := m.Segments[0]; len(s.Rollups) != 1 || !slices.Equal(s.RollupSkipped, []string{"by_ts"}) {
+		t.Errorf("segment after both backfills: %d rollups, skipped %v", len(s.Rollups), s.RollupSkipped)
+	}
+	// 12 segments and 12 rollup files; nothing left over from the skipped one.
+	if files := segmentFiles(t, st); len(files) != 24 {
+		t.Errorf("%d files, want 24", len(files))
+	}
+
+	cases := []struct {
+		name   string
+		table  string
+		rollup catalog.Rollup
+		want   error
+	}{
+		{name: "duplicate name", table: "ev", rollup: byEvent, want: catalog.ErrInvalid},
+		{name: "unknown column", table: "ev", rollup: catalog.Rollup{Name: "x", Dims: []string{"nope"}}, want: catalog.ErrInvalid},
+		{name: "unknown table", table: "nope", rollup: byEvent, want: objstore.ErrNotFound},
+	}
+	for _, c := range cases {
+		if err := catalog.AddRollup(ctx, st, c.table, c.rollup); !errors.Is(err, c.want) {
+			t.Errorf("%s: %v, want %v", c.name, err, c.want)
+		}
 	}
 }
