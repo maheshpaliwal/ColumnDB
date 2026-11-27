@@ -3,6 +3,7 @@ package catalog_test
 import (
 	"cmp"
 	"context"
+	"fmt"
 	"reflect"
 	"slices"
 	"testing"
@@ -230,5 +231,65 @@ func TestRetentionDropsOnlyFullyExpiredSegments(t *testing.T) {
 		if err := catalog.Create(ctx, st, "bad", schema, catalog.Options{Retention: &r}); err == nil {
 			t.Errorf("retention %+v was accepted", r)
 		}
+	}
+}
+
+func TestOrphanSweep(t *testing.T) {
+	ctx := context.Background()
+	st := objstore.NewMem()
+	load(t, st, catalog.Options{SortKey: "ts", Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"event"}, Measures: []string{"price"}}}}, 3, 200)
+	before := queries(t, st)
+	live := segmentFiles(t, st) // 3 segments and their 3 rollups
+	if len(live) != 6 {
+		t.Fatalf("%d segment files before the sweep, want 6", len(live))
+	}
+
+	old := time.Now().Add(-3 * time.Hour).Unix()
+	orphans := map[string]bool{ // key -> should the sweep remove it
+		fmt.Sprintf("tables/ev/seg/p0000-%x-leftover.seg", old):               true,
+		fmt.Sprintf("tables/ev/seg/p0000-%x-leftover.seg.rollup.r", old):      true,
+		fmt.Sprintf("tables/ev/seg/p0000-%x-inflight.seg", time.Now().Unix()): false, // may be a write in progress
+		"tables/ev/seg/p0000-noclock.seg":                                     false, // age unknown: leave it
+	}
+	for key := range orphans {
+		if _, err := st.Put(ctx, key, []byte("x")); err != nil {
+			t.Fatalf("put %s: %v", key, err)
+		}
+	}
+
+	// Without the option nothing is swept.
+	stats, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100})
+	if err != nil || stats.Orphans != 0 || len(segmentFiles(t, st)) != 10 {
+		t.Fatalf("plain compact: %+v, %v", stats, err)
+	}
+	stats, err = catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100, SweepOrphans: true})
+	if err != nil || stats != (catalog.CompactStats{Orphans: 2}) {
+		t.Fatalf("sweep: %+v, %v", stats, err)
+	}
+	left := segmentFiles(t, st)
+	for key, removed := range orphans {
+		if slices.Contains(left, key) == removed {
+			t.Errorf("%s: removed=%v, want %v", key, !slices.Contains(left, key), removed)
+		}
+	}
+	for _, key := range live {
+		if !slices.Contains(left, key) {
+			t.Errorf("the sweep removed a live file: %s", key)
+		}
+	}
+	if after := queries(t, st); !reflect.DeepEqual(after, before) {
+		t.Error("query results changed after the sweep")
+	}
+
+	// Files waiting out the compaction grace period are not orphans.
+	if _, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{TargetRows: 10_000, MinSegments: 2}); err != nil {
+		t.Fatalf("merge: %v", err)
+	}
+	stats, err = catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100, SweepOrphans: true, OrphanGrace: time.Nanosecond})
+	if err != nil || stats.Orphans != 1 { // only the "inflight" file, now past the tiny grace
+		t.Errorf("sweep after a merge: %+v, %v", stats, err)
+	}
+	if m := mustLoad(t, st); len(m.Garbage) != 6 || len(segmentFiles(t, st)) != 6+2+1 {
+		t.Errorf("after merge and sweep: %d garbage entries, %d files", len(m.Garbage), len(segmentFiles(t, st)))
 	}
 }

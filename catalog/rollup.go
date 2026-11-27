@@ -5,7 +5,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
+	"time"
 
 	"coldb/objstore"
 	"coldb/segment"
@@ -143,7 +145,7 @@ func writeSegment(ctx context.Context, st objstore.Store, m *Manifest, cols []se
 	}
 	meta.Partition = part
 	meta.Sorted = m.SortKey != ""
-	meta.Key = fmt.Sprintf("tables/%s/seg/p%04d-%s.seg", m.Table, part, randomID())
+	meta.Key = segmentKey(m.Table, part, time.Now())
 	// Rollups go first: once the segment file exists, everything it needs
 	// is already there.
 	for _, r := range m.Rollups {
@@ -164,6 +166,29 @@ func writeSegment(ctx context.Context, st objstore.Store, m *Manifest, cols []se
 	}
 	_, err = st.Put(ctx, meta.Key, data)
 	return meta, err
+}
+
+func segmentPrefix(table string) string { return "tables/" + table + "/seg/" }
+
+// segmentKey names a new segment file. The creation time is part of the
+// name because the store interface has no modification times, and the
+// orphan sweep needs to know how old an unreferenced file is.
+func segmentKey(table string, part int, created time.Time) string {
+	return fmt.Sprintf("%sp%04d-%x-%s.seg", segmentPrefix(table), part, created.Unix(), randomID())
+}
+
+// keyCreated reads the creation time back out of a segment or rollup key.
+// It reports false for a key that does not carry one.
+func keyCreated(table, key string) (time.Time, bool) {
+	fields := strings.SplitN(strings.TrimPrefix(key, segmentPrefix(table)), "-", 3)
+	if len(fields) != 3 || !strings.HasPrefix(fields[0], "p") {
+		return time.Time{}, false
+	}
+	sec, err := strconv.ParseInt(fields[1], 16, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.Unix(sec, 0), true
 }
 
 // segmentKeys lists a segment's file and its rollup files.

@@ -21,6 +21,14 @@ type CompactOptions struct {
 	// Grace is how long a replaced segment file is kept, so queries that
 	// began on an older manifest can finish. Default one minute.
 	Grace time.Duration
+	// SweepOrphans also removes segment files that no manifest entry refers
+	// to, such as the uploads of a write whose commit failed. It lists every
+	// file of the table, so it is worth running only now and then.
+	SweepOrphans bool
+	// OrphanGrace is how old an unreferenced file must be before the sweep
+	// removes it. It must be longer than any write or compaction can take
+	// between uploading a file and committing it. Default one hour.
+	OrphanGrace time.Duration
 }
 
 type CompactStats struct {
@@ -28,6 +36,7 @@ type CompactStats struct {
 	Created int // segments written in their place
 	Deleted int // replaced or expired files removed after the grace period
 	Expired int // segments dropped by the table's retention
+	Orphans int // unreferenced files removed by the sweep
 }
 
 // Compact merges each shard's small segments into large sorted ones. The
@@ -45,6 +54,9 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 	}
 	if opts.Grace <= 0 {
 		opts.Grace = time.Minute
+	}
+	if opts.OrphanGrace <= 0 {
+		opts.OrphanGrace = time.Hour
 	}
 	var stats CompactStats
 	var err error
@@ -123,7 +135,45 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 			segs = segs[n:]
 		}
 	}
-	return stats, nil
+	if opts.SweepOrphans {
+		stats.Orphans, err = sweepOrphans(ctx, st, table, time.Now().Add(-opts.OrphanGrace))
+	}
+	return stats, err
+}
+
+// sweepOrphans deletes segment files created before cutoff that the
+// manifest does not mention. The file list is read before the manifest, so
+// a file committed in between is seen as referenced.
+func sweepOrphans(ctx context.Context, st objstore.Store, table string, cutoff time.Time) (int, error) {
+	keys, err := st.List(ctx, segmentPrefix(table))
+	if err != nil {
+		return 0, err
+	}
+	m, _, err := Load(ctx, st, table)
+	if err != nil {
+		return 0, err
+	}
+	referenced := map[string]bool{}
+	for _, s := range m.Segments {
+		for _, key := range segmentKeys(s) {
+			referenced[key] = true
+		}
+	}
+	for _, g := range m.Garbage {
+		referenced[g.Key] = true
+	}
+	removed := 0
+	for _, key := range keys {
+		created, ok := keyCreated(table, key)
+		if referenced[key] || !ok || !created.Before(cutoff) {
+			continue
+		}
+		if err := st.Delete(ctx, key); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 // errNoChange is returned by an update function that has nothing to write.

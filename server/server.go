@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"coldb/catalog"
@@ -36,6 +37,10 @@ const (
 	// and compaction it makes, so this only bounds how long a change made
 	// by another process can go unseen.
 	manifestTTL = 10 * time.Second
+
+	// The orphan sweep lists every file of a table, so it runs on one
+	// compaction pass in this many.
+	orphanSweepEvery = 30
 
 	waitNone    = "none"
 	waitDurable = "durable"
@@ -71,6 +76,8 @@ type Server struct {
 	mu      sync.Mutex
 	writers map[string]*ingest.Writer
 	closed  bool
+
+	passes atomic.Int64 // compaction passes run so far
 }
 
 // Open builds a server and opens a writer for every existing table, which
@@ -490,15 +497,17 @@ func (s *Server) compactAll(ctx context.Context) {
 		s.log.Error("compaction: list tables", "error", err)
 		return
 	}
+	opts := s.opts.Compact
+	opts.SweepOrphans = s.passes.Add(1)%orphanSweepEvery == 0
 	for _, table := range tables {
-		stats, err := catalog.Compact(ctx, s.st, table, s.opts.Compact)
+		stats, err := catalog.Compact(ctx, s.st, table, opts)
 		if err != nil {
 			s.log.Error("compaction", "table", table, "error", err)
 			continue
 		}
 		if stats != (catalog.CompactStats{}) {
 			s.eng.Invalidate(table)
-			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted, "expired", stats.Expired)
+			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted, "expired", stats.Expired, "orphans", stats.Orphans)
 		}
 	}
 }
