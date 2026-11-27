@@ -32,6 +32,7 @@ var (
 	ttl       = flag.Duration("manifest-ttl", 0, "manifest cache lifetime (0 reads it on every query)")
 	dir       = flag.String("dir", "", "store data on local disk under this directory, with no simulated latency")
 	useRollup = flag.Bool("rollup", false, "keep a rollup by (event, outlet_id) with measure qty")
+	warmup    = flag.Int("warmup", 0, "runs of each query made, and not measured, before timing starts")
 	getPrice  = flag.Float64("getprice", 0.0004, "assumed USD per 1,000 GET requests")
 )
 
@@ -153,6 +154,11 @@ func main() {
 
 	fmt.Printf("%-46s %7s %7s %7s %7s %9s %8s %9s %12s\n", fmt.Sprintf("query (cache %d MB, manifest ttl %v)", *cacheMB, *ttl), "p50", "p95", "p99", "max", "rows/qry", "GETs", "MB/qry", "$/1M qry")
 	for _, q := range queries {
+		for range *warmup {
+			if _, err := eng.Run(ctx, q.make()); err != nil {
+				log.Fatal(err)
+			}
+		}
 		g0, b0 := metered.Gets.Load(), metered.BytesRead.Load()
 		lat := make([]time.Duration, q.runs)
 		var scanned int64
