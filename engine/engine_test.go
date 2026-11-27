@@ -122,6 +122,8 @@ func TestAggregateWithPruning(t *testing.T) {
 func TestSelectLimitAndPredicates(t *testing.T) {
 	e, _ := newTable(t, catalog.Options{SortKey: "ts"})
 	ctx := context.Background()
+	// One segment at a time, so "the first rows found" are the first rows.
+	e.Parallel = 1
 	res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, Where: []Pred{{Col: "event", Op: Eq, Val: "pick"}}, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
@@ -494,5 +496,65 @@ func TestRollupsGiveTheSameAnswers(t *testing.T) {
 	}
 	if err := catalog.Create(ctx, st, "bad", schema, catalog.Options{Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"price"}}}}); err == nil {
 		t.Error("rollup on a float dimension was accepted")
+	}
+}
+
+func TestLimitsAndCancellation(t *testing.T) {
+	e, st := newTable(t, catalog.Options{SortKey: "ts"}) // 10 segments of 5000 rows
+	ctx := context.Background()
+	pick := []Pred{{Col: "event", Op: Eq, Val: "pick"}}
+
+	// LIMIT stops reading: with one scan at a time, only the first segment
+	// is touched.
+	e.Parallel = 1
+	before := st.Gets.Load()
+	res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts"}, Where: pick, Limit: 10})
+	if err != nil || len(res.Rows) != 10 || res.Stats.RowsScanned != 5000 {
+		t.Errorf("limit 10: %d rows, scanned %d, %v; want 10 rows from one 5000-row segment", len(res.Rows), res.Stats.RowsScanned, err)
+	}
+	if gets := st.Gets.Load() - before; gets != 2 { // the manifest and one segment
+		t.Errorf("limit 10 made %d reads, want 2", gets)
+	}
+	// In parallel the scans share the limit: exactly that many rows come
+	// back, all of them matching.
+	e.Parallel = 64
+	res, err = e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, Where: pick, Limit: 7000})
+	if err != nil || len(res.Rows) != 7000 {
+		t.Fatalf("limit 7000: %d rows, %v", len(res.Rows), err)
+	}
+	for _, row := range res.Rows {
+		if row[1] != "pick" {
+			t.Fatalf("limit 7000 returned a non-matching row: %v", row)
+		}
+	}
+
+	// MaxRows refuses a query that would return too much, and allows the
+	// same query once it is bounded.
+	e.MaxRows = 1000
+	cases := []struct {
+		name string
+		q    Query
+		ok   bool
+	}{
+		{name: "rows without a limit", q: Query{Table: "ev", Select: []string{"ts"}, Where: pick}, ok: false},
+		{name: "limit above the cap", q: Query{Table: "ev", Select: []string{"ts"}, Limit: 1001}, ok: false},
+		{name: "limit at the cap", q: Query{Table: "ev", Select: []string{"ts"}, Limit: 1000}, ok: true},
+		{name: "few rows without a limit", q: Query{Table: "ev", Select: []string{"ts"}, Where: []Pred{{Col: "ts", Op: Lt, Val: 500}}}, ok: true},
+		{name: "too many groups", q: Query{Table: "ev", GroupBy: []string{"ts"}, Aggs: []Agg{{Func: Count}}}, ok: false},
+		{name: "groups with a limit", q: Query{Table: "ev", GroupBy: []string{"ts"}, Aggs: []Agg{{Func: Count}}, Limit: 5}, ok: true},
+		{name: "few groups", q: Query{Table: "ev", GroupBy: []string{"event"}, Aggs: []Agg{{Func: Count}}}, ok: true},
+	}
+	for _, c := range cases {
+		_, err := e.Run(ctx, c.q)
+		if c.ok && err != nil || !c.ok && !errors.Is(err, ErrBadQuery) {
+			t.Errorf("%s: %v, want ok=%v", c.name, err, c.ok)
+		}
+	}
+
+	// A cancelled query stops instead of scanning on.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := e.Run(cancelled, Query{Table: "ev", Aggs: []Agg{{Func: Sum, Col: "qty"}}}); !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled query: %v", err)
 	}
 }

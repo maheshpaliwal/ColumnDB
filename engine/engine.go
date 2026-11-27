@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -70,7 +71,9 @@ func (a Agg) String() string {
 }
 
 // Query is either a row query (Select, Limit) or an aggregate query
-// (GroupBy, Aggs). Limit 0 means no limit.
+// (GroupBy, Aggs). Limit 0 means no limit. A row query has no defined
+// order, so with a Limit it returns whichever matching rows are found
+// first and stops reading further segments.
 type Query struct {
 	Table   string
 	Select  []string
@@ -111,6 +114,10 @@ type Engine struct {
 	// the gap between them is at most this many bytes. Fewer requests cost
 	// less; the price is reading the gap. Default 256 KiB.
 	CoalesceGap int64
+	// MaxRows caps how many rows or groups one query may return, so a
+	// single query cannot exhaust the node's memory. A query over the cap
+	// fails with ErrBadQuery. Zero means no cap.
+	MaxRows int
 	// CacheBytes is the memory budget for decoded columns kept between
 	// queries. Zero reads every column from the store on every query.
 	CacheBytes int64
@@ -199,6 +206,29 @@ type plan struct {
 	sortCol int
 	// rollups are the table's rollups able to answer this query.
 	rollups []*rollupPlan
+	// collected counts the rows a row query has claimed so far, across the
+	// segments being scanned in parallel.
+	collected atomic.Int64
+}
+
+// reserve claims up to n of the rows still allowed under limit and returns
+// how many it got. Scans running in parallel therefore materialise exactly
+// limit rows between them, never more.
+func (p *plan) reserve(n int) int {
+	for {
+		cur := p.collected.Load()
+		take := min(int64(n), int64(p.limit)-cur)
+		if take <= 0 {
+			return 0
+		}
+		if p.collected.CompareAndSwap(cur, cur+take) {
+			return int(take)
+		}
+	}
+}
+
+func tooManyRows(limit int) error {
+	return fmt.Errorf("%w: engine: the query returns more than %d rows or groups; add a filter or a smaller LIMIT", ErrBadQuery, limit)
 }
 
 type planAgg struct {
@@ -295,6 +325,12 @@ func newPlan(m *catalog.Manifest, q Query) (*plan, error) {
 // Run executes q.
 func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 	start := time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if e.MaxRows > 0 && q.Limit > e.MaxRows {
+		return nil, tooManyRows(e.MaxRows)
+	}
 	e.init()
 	m, err := e.manifest(ctx, q.Table)
 	if err != nil {
@@ -372,16 +408,16 @@ func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 		for _, a := range q.Aggs {
 			res.Columns = append(res.Columns, a.String())
 		}
-		res.Rows = p.finish(parts)
+		res.Rows, err = p.finish(parts, e.MaxRows)
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		for _, i := range p.out {
 			res.Columns = append(res.Columns, p.need[i])
 		}
 		for _, pt := range parts {
 			res.Rows = append(res.Rows, pt.rows...)
-		}
-		if p.limit > 0 && len(res.Rows) > p.limit {
-			res.Rows = res.Rows[:p.limit]
 		}
 	}
 	res.Stats.Elapsed = time.Since(start)
@@ -400,6 +436,14 @@ type part struct {
 }
 
 func (e *Engine) scan(ctx context.Context, s *segment.Meta, p *plan) (*part, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err // cancelled or timed out: do not start another segment
+	}
+	if !p.isAgg && p.limit > 0 && p.collected.Load() >= int64(p.limit) {
+		// The LIMIT is already satisfied by other segments. Without ORDER BY
+		// any matching rows will do, so this segment is not read at all.
+		return &part{}, nil
+	}
 	if rp, rm := p.rollupFor(s); rp != nil {
 		return e.scanRollup(ctx, rm, rp, p)
 	}
@@ -441,8 +485,10 @@ func (e *Engine) scan(ctx context.Context, s *segment.Meta, p *plan) (*part, err
 		pt.groups = p.aggregate(cols, sel)
 		return pt, nil
 	}
-	if p.limit > 0 && len(sel) > p.limit {
-		sel = sel[:p.limit]
+	if p.limit > 0 {
+		sel = sel[:p.reserve(len(sel))]
+	} else if n := p.collected.Add(int64(len(sel))); e.MaxRows > 0 && n > int64(e.MaxRows) {
+		return nil, tooManyRows(e.MaxRows)
 	}
 	pt.rows = make([][]any, len(sel))
 	for k, r := range sel {

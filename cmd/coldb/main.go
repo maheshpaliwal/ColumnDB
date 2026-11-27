@@ -45,6 +45,8 @@ func run() error {
 	window := flag.Duration("window", 10*time.Second, "write window: how long rows are buffered before a commit")
 	cacheMB := flag.Int64("cache-mb", 1024, "memory for decoded columns, in MB")
 	compactEvery := flag.Duration("compact-every", time.Minute, "pause between compaction passes")
+	maxRows := flag.Int("max-result-rows", 1_000_000, "most rows or groups one query may return")
+	queryTimeout := flag.Duration("query-timeout", 30*time.Second, "longest a query may run")
 	bucket := flag.String("s3-bucket", "", "S3 bucket for the backup copy (empty: local disk only)")
 	region := flag.String("s3-region", "", "S3 region")
 	endpoint := flag.String("s3-endpoint", "", "endpoint of an S3-compatible server (empty: AWS)")
@@ -84,10 +86,12 @@ func run() error {
 	}
 
 	srv, err := server.Open(ctx, store, server.Options{
-		Window:       *window,
-		WALDir:       filepath.Join(*dir, "wal"),
-		CacheBytes:   *cacheMB << 20,
-		CompactEvery: *compactEvery,
+		Window:        *window,
+		WALDir:        filepath.Join(*dir, "wal"),
+		CacheBytes:    *cacheMB << 20,
+		CompactEvery:  *compactEvery,
+		MaxResultRows: *maxRows,
+		QueryTimeout:  *queryTimeout,
 	})
 	if err != nil {
 		return err

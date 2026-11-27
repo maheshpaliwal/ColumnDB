@@ -171,7 +171,7 @@ func (p *plan) aggregate(cols []segment.Column, sel []int32) map[string]*group {
 
 // finish merges per-segment groups and renders result rows, ordered by the
 // group key.
-func (p *plan) finish(parts []*part) [][]any {
+func (p *plan) finish(parts []*part, maxRows int) ([][]any, error) {
 	total := map[string]*group{}
 	if len(p.group) == 0 {
 		total[""] = &group{st: make([]aggState, len(p.aggs))}
@@ -187,6 +187,9 @@ func (p *plan) finish(parts []*part) [][]any {
 				t.st[i].merge(&g.st[i])
 			}
 		}
+	}
+	if maxRows > 0 && len(total) > maxRows && (p.limit == 0 || p.limit > maxRows) {
+		return nil, tooManyRows(maxRows)
 	}
 	rows := make([][]any, 0, len(total))
 	for _, g := range total {
@@ -208,7 +211,7 @@ func (p *plan) finish(parts []*part) [][]any {
 	if p.limit > 0 && len(rows) > p.limit {
 		rows = rows[:p.limit]
 	}
-	return rows
+	return rows, nil
 }
 
 func compareAny(a, b any) int {

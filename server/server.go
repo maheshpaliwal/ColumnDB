@@ -30,9 +30,11 @@ import (
 )
 
 const (
-	defaultMaxBody      = 64 << 20
-	defaultCompactEvery = time.Minute
-	resultCacheEntries  = 10_000
+	defaultMaxBody       = 64 << 20
+	defaultCompactEvery  = time.Minute
+	defaultMaxResultRows = 1_000_000
+	defaultQueryTimeout  = 30 * time.Second
+	resultCacheEntries   = 10_000
 	// The server invalidates the engine's manifest cache on every commit
 	// and compaction it makes, so this only bounds how long a change made
 	// by another process can go unseen.
@@ -62,6 +64,10 @@ type Options struct {
 	// CompactEvery is the pause between compaction passes.
 	CompactEvery time.Duration
 	Compact      catalog.CompactOptions
+	// MaxResultRows caps the rows or groups one query may return.
+	MaxResultRows int
+	// QueryTimeout ends a query that runs longer than this.
+	QueryTimeout time.Duration
 	// MaxBodyBytes bounds a request body.
 	MaxBodyBytes int64
 	Logger       *slog.Logger
@@ -89,6 +95,12 @@ func Open(ctx context.Context, st objstore.Store, opts Options) (*Server, error)
 	if opts.MaxBodyBytes <= 0 {
 		opts.MaxBodyBytes = defaultMaxBody
 	}
+	if opts.MaxResultRows <= 0 {
+		opts.MaxResultRows = defaultMaxResultRows
+	}
+	if opts.QueryTimeout <= 0 {
+		opts.QueryTimeout = defaultQueryTimeout
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
@@ -98,7 +110,7 @@ func Open(ctx context.Context, st objstore.Store, opts Options) (*Server, error)
 		log:     opts.Logger,
 		writers: map[string]*ingest.Writer{},
 		eng: &engine.Engine{
-			Store: st, CacheBytes: opts.CacheBytes,
+			Store: st, CacheBytes: opts.CacheBytes, MaxRows: opts.MaxResultRows,
 			ManifestTTL: manifestTTL, ResultCacheEntries: resultCacheEntries,
 		},
 	}
@@ -243,7 +255,13 @@ func (s *Server) handleQuery(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, http.StatusBadRequest, err)
 		return
 	}
-	res, err := stmt.Run(r.Context(), s.eng)
+	ctx, cancel := context.WithTimeout(r.Context(), s.opts.QueryTimeout)
+	defer cancel()
+	res, err := stmt.Run(ctx, s.eng)
+	if errors.Is(err, context.DeadlineExceeded) {
+		s.fail(w, r, http.StatusGatewayTimeout, fmt.Errorf("query ran longer than %s", s.opts.QueryTimeout))
+		return
+	}
 	if err != nil {
 		s.fail(w, r, statusOf(err), err)
 		return

@@ -250,3 +250,54 @@ func TestRestartRecoversDurableRows(t *testing.T) {
 		t.Errorf("close: %v", err)
 	}
 }
+
+func TestQueryLimits(t *testing.T) {
+	st, err := objstore.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	open := func(opts Options) *harness {
+		t.Helper()
+		opts.Window = 20 * time.Millisecond
+		srv, err := Open(context.Background(), st, opts)
+		if err != nil {
+			t.Fatalf("open server: %v", err)
+		}
+		web := httptest.NewServer(srv.Handler())
+		t.Cleanup(web.Close)
+		return &harness{t: t, srv: srv, web: web}
+	}
+	h := open(Options{MaxResultRows: 2})
+	h.call(http.MethodPost, "/tables", createEvents, nil)
+	rows := `[{"ts": 1, "event": "a", "qty": 1, "price": 1}, {"ts": 2, "event": "b", "qty": 1, "price": 1}, {"ts": 3, "event": "c", "qty": 1, "price": 1}]`
+	if status := h.call(http.MethodPost, "/tables/events/rows?wait=commit", rows, nil); status != http.StatusOK {
+		t.Fatalf("write: status %d", status)
+	}
+	var out errorResponse
+	if status := h.call(http.MethodPost, "/query", "select * from events", &out); status != http.StatusBadRequest || !strings.Contains(out.Error, "more than 2 rows") {
+		t.Errorf("unbounded query: status %d, %q", status, out.Error)
+	}
+	// ORDER BY has to see every matching row before it can cut to the
+	// limit, so three matching rows are over a cap of two.
+	if status := h.call(http.MethodPost, "/query", "select ts from events order by ts desc limit 2", &out); status != http.StatusBadRequest {
+		t.Errorf("order by over the cap: status %d, %q", status, out.Error)
+	}
+	if got := h.query("select ts from events limit 2"); len(got.Rows) != 2 {
+		t.Errorf("limit 2: %v", got.Rows)
+	}
+	if got := h.query("select ts from events where ts >= 2 order by ts desc"); !reflect.DeepEqual(got.Rows, [][]any{{3.0}, {2.0}}) {
+		t.Errorf("filtered to two rows: %v", got.Rows)
+	}
+	if err := h.srv.Close(context.Background()); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	// A query that outlives the timeout is cut off and reported as such.
+	slow := open(Options{QueryTimeout: time.Nanosecond})
+	if status := slow.call(http.MethodPost, "/query", "select ts from events limit 1", &out); status != http.StatusGatewayTimeout || !strings.Contains(out.Error, "longer than") {
+		t.Errorf("timed-out query: status %d, %q", status, out.Error)
+	}
+	if err := slow.srv.Close(context.Background()); err != nil {
+		t.Errorf("close: %v", err)
+	}
+}
