@@ -59,9 +59,9 @@ func TestAggregateWithPruning(t *testing.T) {
 	e, _ := newTable(t, catalog.Options{SortKey: "ts"})
 	res, err := e.Run(context.Background(), Query{
 		Table:   "ev",
-		Where:   []Pred{{"ts", Ge, 10000}, {"ts", Lt, 12000}, {"outlet", Eq, 7}},
+		Where:   []Pred{{Col: "ts", Op: Ge, Val: 10000}, {Col: "ts", Op: Lt, Val: 12000}, {Col: "outlet", Op: Eq, Val: 7}},
 		GroupBy: []string{"event"},
-		Aggs:    []Agg{{Sum, "qty"}, {Count, ""}, {Avg, "price"}, {Min, "ts"}, {Max, "ts"}},
+		Aggs:    []Agg{{Func: Sum, Col: "qty"}, {Func: Count}, {Func: Avg, Col: "price"}, {Func: Min, Col: "ts"}, {Func: Max, Col: "ts"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -104,7 +104,7 @@ func TestAggregateWithPruning(t *testing.T) {
 func TestSelectLimitAndPredicates(t *testing.T) {
 	e, _ := newTable(t, catalog.Options{SortKey: "ts"})
 	ctx := context.Background()
-	res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, Where: []Pred{{"event", Eq, "pick"}}, Limit: 10})
+	res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, Where: []Pred{{Col: "event", Op: Eq, Val: "pick"}}, Limit: 10})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestSelectLimitAndPredicates(t *testing.T) {
 	}
 
 	count := func(where ...Pred) int64 {
-		res, err := e.Run(ctx, Query{Table: "ev", Where: where, Aggs: []Agg{{Count, ""}}})
+		res, err := e.Run(ctx, Query{Table: "ev", Where: where, Aggs: []Agg{{Func: Count}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,17 +137,17 @@ func TestSelectLimitAndPredicates(t *testing.T) {
 		got   int64
 		match func(i int) bool
 	}{
-		{"ne", count(Pred{"event", Ne, "pick"}), func(i int) bool { return i%3 != 1 }},
-		{"string range", count(Pred{"event", Gt, "b"}, Pred{"event", Le, "pick"}), func(i int) bool { return i%3 == 1 }},
-		{"float", count(Pred{"price", Ge, 2.5}, Pred{"qty", Lt, 3}), func(i int) bool { return i%11 >= 5 && i%7 < 3 }},
-		{"none", count(Pred{"ts", Gt, testRows}), func(int) bool { return false }},
+		{name: "ne", got: count(Pred{Col: "event", Op: Ne, Val: "pick"}), match: func(i int) bool { return i%3 != 1 }},
+		{name: "string range", got: count(Pred{Col: "event", Op: Gt, Val: "b"}, Pred{Col: "event", Op: Le, Val: "pick"}), match: func(i int) bool { return i%3 == 1 }},
+		{name: "float", got: count(Pred{Col: "price", Op: Ge, Val: 2.5}, Pred{Col: "qty", Op: Lt, Val: 3}), match: func(i int) bool { return i%11 >= 5 && i%7 < 3 }},
+		{name: "none", got: count(Pred{Col: "ts", Op: Gt, Val: testRows}), match: func(int) bool { return false }},
 	}
 	for _, c := range checks {
 		if want := brute(c.match); c.got != want {
 			t.Errorf("%s: count %d, want %d", c.name, c.got, want)
 		}
 	}
-	if _, err := e.Run(ctx, Query{Table: "ev", Where: []Pred{{"ts", Eq, "x"}}}); err == nil {
+	if _, err := e.Run(ctx, Query{Table: "ev", Where: []Pred{{Col: "ts", Op: Eq, Val: "x"}}}); err == nil {
 		t.Error("type mismatch in predicate was accepted")
 	}
 }
@@ -155,7 +155,7 @@ func TestSelectLimitAndPredicates(t *testing.T) {
 func TestCountStarReadsOnlyManifest(t *testing.T) {
 	e, st := newTable(t, catalog.Options{SortKey: "ts"})
 	before := st.Gets.Load()
-	res, err := e.Run(context.Background(), Query{Table: "ev", Aggs: []Agg{{Count, ""}}})
+	res, err := e.Run(context.Background(), Query{Table: "ev", Aggs: []Agg{{Func: Count}}})
 	if err != nil || res.Rows[0][0] != int64(testRows) {
 		t.Fatalf("count(*) = %v, %v", res, err)
 	}
@@ -167,7 +167,7 @@ func TestCountStarReadsOnlyManifest(t *testing.T) {
 func TestShardPruning(t *testing.T) {
 	e, _ := newTable(t, catalog.Options{SortKey: "ts", PartitionKey: "outlet", Partitions: 8})
 	res, err := e.Run(context.Background(), Query{
-		Table: "ev", Where: []Pred{{"outlet", Eq, 7}}, Aggs: []Agg{{Count, ""}, {Sum, "qty"}},
+		Table: "ev", Where: []Pred{{Col: "outlet", Op: Eq, Val: 7}}, Aggs: []Agg{{Func: Count}, {Func: Sum, Col: "qty"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -258,8 +258,8 @@ func TestCaches(t *testing.T) {
 	ctx := context.Background()
 	q := func(outlet int) Query {
 		return Query{
-			Table: "ev", Where: []Pred{{"ts", Lt, 20000}, {"outlet", Eq, outlet}},
-			GroupBy: []string{"event"}, Aggs: []Agg{{Sum, "qty"}},
+			Table: "ev", Where: []Pred{{Col: "ts", Op: Lt, Val: 20000}, {Col: "outlet", Op: Eq, Val: outlet}},
+			GroupBy: []string{"event"}, Aggs: []Agg{{Func: Sum, Col: "qty"}},
 		}
 	}
 	first, err := e.Run(ctx, q(7))
@@ -339,7 +339,7 @@ func TestTieredSurvivesLosingTheLocalDisk(t *testing.T) {
 	if err := catalog.Append(ctx, st, "ev", testCols(ids), 5000); err != nil {
 		t.Fatal(err)
 	}
-	q := Query{Table: "ev", Where: []Pred{{"outlet", Eq, 7}}, GroupBy: []string{"event"}, Aggs: []Agg{{Sum, "qty"}, {Count, ""}}}
+	q := Query{Table: "ev", Where: []Pred{{Col: "outlet", Op: Eq, Val: 7}}, GroupBy: []string{"event"}, Aggs: []Agg{{Func: Sum, Col: "qty"}, {Func: Count}}}
 	backup.reads.Store(0) // creating the table checks the backup once
 	want, err := (&Engine{Store: st}).Run(ctx, q)
 	if err != nil {
@@ -403,23 +403,23 @@ func TestRollupsGiveTheSameAnswers(t *testing.T) {
 		}
 	}
 	e := &Engine{Store: st}
-	allAggs := []Agg{{Sum, "qty"}, {Count, ""}, {Avg, "price"}, {Min, "qty"}, {Max, "price"}, {Count, "qty"}, {Sum, "price"}}
+	allAggs := []Agg{{Func: Sum, Col: "qty"}, {Func: Count}, {Func: Avg, Col: "price"}, {Func: Min, Col: "qty"}, {Func: Max, Col: "price"}, {Func: Count, Col: "qty"}, {Func: Sum, Col: "price"}}
 	cases := []struct {
 		name        string
 		q           Query
 		fromRollup  int
 		rollupsOnly bool
 	}{
-		{"no filter", Query{GroupBy: []string{"event"}, Aggs: allAggs}, 10, true},
-		{"no group", Query{Aggs: allAggs}, 10, true},
-		{"filter on a dimension", Query{Where: []Pred{{"outlet", Eq, 7}, {"event", Ne, "pick"}}, GroupBy: []string{"event", "outlet"}, Aggs: allAggs}, 10, true},
+		{name: "no filter", q: Query{GroupBy: []string{"event"}, Aggs: allAggs}, fromRollup: 10, rollupsOnly: true},
+		{name: "no group", q: Query{Aggs: allAggs}, fromRollup: 10, rollupsOnly: true},
+		{name: "filter on a dimension", q: Query{Where: []Pred{{Col: "outlet", Op: Eq, Val: 7}, {Col: "event", Op: Ne, Val: "pick"}}, GroupBy: []string{"event", "outlet"}, Aggs: allAggs}, fromRollup: 10, rollupsOnly: true},
 		// ts is not a dimension. Segments fully inside the range use the
 		// rollup; the one cut by the range end is read raw.
-		{"time range", Query{Where: []Pred{{"ts", Ge, 5000}, {"ts", Lt, 22000}}, GroupBy: []string{"outlet"}, Aggs: allAggs}, 3, false},
-		{"group by a non-dimension", Query{Where: []Pred{{"ts", Lt, 30}}, GroupBy: []string{"ts"}, Aggs: []Agg{{Count, ""}}}, 0, false},
-		{"aggregate of a non-measure", Query{GroupBy: []string{"event"}, Aggs: []Agg{{Max, "ts"}}}, 0, false},
+		{name: "time range", q: Query{Where: []Pred{{Col: "ts", Op: Ge, Val: 5000}, {Col: "ts", Op: Lt, Val: 22000}}, GroupBy: []string{"outlet"}, Aggs: allAggs}, fromRollup: 3, rollupsOnly: false},
+		{name: "group by a non-dimension", q: Query{Where: []Pred{{Col: "ts", Op: Lt, Val: 30}}, GroupBy: []string{"ts"}, Aggs: []Agg{{Func: Count}}}, fromRollup: 0, rollupsOnly: false},
+		{name: "aggregate of a non-measure", q: Query{GroupBy: []string{"event"}, Aggs: []Agg{{Func: Max, Col: "ts"}}}, fromRollup: 0, rollupsOnly: false},
 		// Pruned by min/max before any rollup is read.
-		{"no matching rows", Query{Where: []Pred{{"outlet", Eq, 999}}, Aggs: allAggs}, 0, false},
+		{name: "no matching rows", q: Query{Where: []Pred{{Col: "outlet", Op: Eq, Val: 999}}, Aggs: allAggs}, fromRollup: 0, rollupsOnly: false},
 	}
 	for _, c := range cases {
 		c.q.Table = "raw"

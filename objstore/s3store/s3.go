@@ -105,9 +105,8 @@ func (s *Store) Get(ctx context.Context, key string) ([]byte, string, error) {
 		}
 		return nil, "", err
 	}
-	defer out.Body.Close()
 	data, err := io.ReadAll(out.Body)
-	return data, aws.ToString(out.ETag), err
+	return data, aws.ToString(out.ETag), errors.Join(err, out.Body.Close())
 }
 
 func (s *Store) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
@@ -132,8 +131,8 @@ func (s *Store) GetRange(ctx context.Context, key string, off, n int64) ([]byte,
 		}
 		return nil, err
 	}
-	defer out.Body.Close()
-	return io.ReadAll(out.Body)
+	data, err := io.ReadAll(out.Body)
+	return data, errors.Join(err, out.Body.Close())
 }
 
 func (s *Store) Put(ctx context.Context, key string, data []byte) (string, error) {

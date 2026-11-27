@@ -13,9 +13,16 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"coldb/catalog"
 	"coldb/objstore"
 	"coldb/segment"
+)
+
+const (
+	defaultParallel    = 64
+	defaultCoalesceGap = 256 << 10
 )
 
 type Op int
@@ -333,33 +340,24 @@ func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 	res.Stats.SegmentsScanned = len(segs)
 
 	parts := make([]*part, len(segs))
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	par := e.Parallel
 	if par <= 0 {
-		par = 64
+		par = defaultParallel
 	}
-	sem := make(chan struct{}, par)
-	var wg sync.WaitGroup
-	var once sync.Once
-	var firstErr error
+	scans, scanCtx := errgroup.WithContext(ctx)
+	scans.SetLimit(par)
 	for i := range segs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			pt, err := e.scan(ctx, &segs[i], p)
+		scans.Go(func() error {
+			pt, err := e.scan(scanCtx, &segs[i], p)
 			if err != nil {
-				once.Do(func() { firstErr = err; cancel() })
-				return
+				return err
 			}
 			parts[i] = pt
-		}()
+			return nil
+		})
 	}
-	wg.Wait()
-	if firstErr != nil {
-		return nil, firstErr
+	if err := scans.Wait(); err != nil {
+		return nil, err
 	}
 
 	for _, pt := range parts {
@@ -481,7 +479,7 @@ func (e *Engine) fetch(ctx context.Context, s *segment.Meta, need []string) ([]s
 
 	gap := e.CoalesceGap
 	if gap == 0 {
-		gap = 256 << 10
+		gap = defaultCoalesceGap
 	}
 	type span struct {
 		off, end int64
@@ -498,34 +496,32 @@ func (e *Engine) fetch(ctx context.Context, s *segment.Meta, need []string) ([]s
 		spans = append(spans, span{cm.Offset, cm.Offset + cm.Length, []int{ci}})
 	}
 
-	errs := make([]error, len(spans))
-	var wg sync.WaitGroup
-	for si, sp := range spans {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			buf, err := e.Store.GetRange(ctx, s.Key, sp.off, sp.end-sp.off)
-			if err == nil && int64(len(buf)) != sp.end-sp.off {
-				err = fmt.Errorf("engine: short read on %s", s.Key)
+	reads, readCtx := errgroup.WithContext(ctx)
+	for _, sp := range spans {
+		reads.Go(func() error {
+			buf, err := e.Store.GetRange(readCtx, s.Key, sp.off, sp.end-sp.off)
+			if err != nil {
+				return err
+			}
+			if int64(len(buf)) != sp.end-sp.off {
+				return fmt.Errorf("engine: short read on %s", s.Key)
 			}
 			for _, ci := range sp.cols {
-				if err != nil {
-					break
-				}
 				cm := metas[ci]
-				cols[ci], err = segment.Decode(cm, s.Rows, buf[cm.Offset-sp.off:cm.Offset-sp.off+cm.Length])
-				if err == nil && e.cols != nil {
-					e.cols.put(s.Key+"\x00"+need[ci], cols[ci])
+				col, err := segment.Decode(cm, s.Rows, buf[cm.Offset-sp.off:cm.Offset-sp.off+cm.Length])
+				if err != nil {
+					return err
+				}
+				cols[ci] = col
+				if e.cols != nil {
+					e.cols.put(s.Key+"\x00"+need[ci], col)
 				}
 			}
-			errs[si] = err
-		}()
+			return nil
+		})
 	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
-		}
+	if err := reads.Wait(); err != nil {
+		return nil, err
 	}
 	return cols, nil
 }

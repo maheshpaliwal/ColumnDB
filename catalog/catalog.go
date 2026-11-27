@@ -7,12 +7,13 @@ package catalog
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
-	"sync"
+	"strings"
+
+	"golang.org/x/sync/errgroup"
 
 	"coldb/objstore"
 	"coldb/segment"
@@ -54,6 +55,9 @@ type Options struct {
 	// Rollups are built for every segment written from now on.
 	Rollups []Rollup
 }
+
+// maxUploads bounds concurrent segment uploads in one append.
+const maxUploads = 8
 
 // ErrExists is returned when creating a table that is already there.
 var ErrExists = errors.New("already exists")
@@ -188,20 +192,16 @@ func AppendBatch(ctx context.Context, st objstore.Store, table string, cols []se
 	}
 
 	metas := make([]segment.Meta, len(jobs))
-	errs := make([]error, len(jobs))
-	sem := make(chan struct{}, 8)
-	var wg sync.WaitGroup
+	uploads, uploadCtx := errgroup.WithContext(ctx)
+	uploads.SetLimit(maxUploads)
 	for i, j := range jobs {
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			metas[i], errs[i] = writeSegment(ctx, st, m, j.cols, j.part)
-		}()
+		uploads.Go(func() error {
+			meta, err := writeSegment(uploadCtx, st, m, j.cols, j.part)
+			metas[i] = meta
+			return err
+		})
 	}
-	wg.Wait()
-	if err := errors.Join(errs...); err != nil {
+	if err := uploads.Wait(); err != nil {
 		return err
 	}
 
@@ -240,9 +240,7 @@ func AppendBatch(ctx context.Context, st objstore.Store, table string, cols []se
 }
 
 func randomID() string {
-	var b [8]byte
-	rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+	return strings.ToLower(rand.Text())
 }
 
 func slice(cols []segment.Column, lo, hi int) []segment.Column {

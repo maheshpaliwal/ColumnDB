@@ -68,7 +68,7 @@ func TestStringEncodings(t *testing.T) {
 }
 
 func TestBuildDecode(t *testing.T) {
-	schema := Schema{{"id", Int64}, {"price", Float64}, {"name", String}}
+	schema := Schema{{Name: "id", Type: Int64}, {Name: "price", Type: Float64}, {Name: "name", Type: String}}
 	cols := []Column{
 		{Type: Int64, Ints: []int64{5, 3, 9}},
 		{Type: Float64, Floats: []float64{1.5, -2, 0}},

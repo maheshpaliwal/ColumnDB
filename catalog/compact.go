@@ -217,7 +217,7 @@ func mergeSegments(ctx context.Context, st objstore.Store, m *Manifest, in []seg
 		// The new files were never referenced; remove them.
 		for _, s := range out {
 			for _, key := range segmentKeys(s) {
-				st.Delete(ctx, key)
+				err = errors.Join(err, st.Delete(ctx, key))
 			}
 		}
 		return 0, err

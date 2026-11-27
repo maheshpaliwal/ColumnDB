@@ -99,15 +99,15 @@ func run() error {
 	go func() { serveErr <- httpServer.ListenAndServe() }()
 	slog.Info("coldb serving", "listen", *listen, "dir", *dir, "s3_backup", *bucket != "")
 
+	var errs []error
 	select {
-	case err = <-serveErr:
+	case err := <-serveErr:
+		errs = append(errs, err) // the listener failed, for example the port is taken
 	case <-ctx.Done():
 	}
 	// Shut down on a fresh context: the one above is already cancelled.
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if shutdownErr := httpServer.Shutdown(shutdownCtx); err == nil || errors.Is(err, http.ErrServerClosed) {
-		err = shutdownErr
-	}
-	return errors.Join(err, srv.Close(shutdownCtx))
+	errs = append(errs, httpServer.Shutdown(shutdownCtx), srv.Close(shutdownCtx))
+	return errors.Join(errs...)
 }

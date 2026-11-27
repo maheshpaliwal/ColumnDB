@@ -3,6 +3,7 @@ package ingest
 import (
 	"bufio"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"math"
@@ -28,7 +29,19 @@ type walFile struct {
 	path  string
 	f     *os.File
 	bw    *bufio.Writer
+	rec   []byte // reused buffer for one framed record
 	dirty bool
+}
+
+const walBufferBytes = 1 << 20
+
+// removeFile deletes a log file; one that is already gone is not an error.
+func removeFile(path string) error {
+	err := os.Remove(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func walName(dir, table, id string, seq int64) string {
@@ -41,21 +54,24 @@ func createWAL(path string) (*walFile, error) {
 		return nil, err
 	}
 	// Make the new file name itself durable.
-	if d, err := os.Open(filepath.Dir(path)); err == nil {
-		d.Sync()
-		d.Close()
+	d, err := os.Open(filepath.Dir(path))
+	if err == nil {
+		err = errors.Join(d.Sync(), d.Close())
 	}
-	return &walFile{path: path, f: f, bw: bufio.NewWriterSize(f, 1<<20)}, nil
+	if err != nil {
+		return nil, errors.Join(err, f.Close())
+	}
+	return &walFile{path: path, f: f, bw: bufio.NewWriterSize(f, walBufferBytes)}, nil
 }
 
-func (w *walFile) append(payload []byte) {
-	var hdr [binary.MaxVarintLen64]byte
-	w.bw.Write(hdr[:binary.PutUvarint(hdr[:], uint64(len(payload)))])
-	w.bw.Write(payload)
-	var crc [4]byte
-	binary.LittleEndian.PutUint32(crc[:], crc32.ChecksumIEEE(payload))
-	w.bw.Write(crc[:]) // bufio errors are sticky and surface in sync
+func (w *walFile) append(payload []byte) error {
+	rec := binary.AppendUvarint(w.rec[:0], uint64(len(payload)))
+	rec = append(rec, payload...)
+	rec = binary.LittleEndian.AppendUint32(rec, crc32.ChecksumIEEE(payload))
+	w.rec = rec
 	w.dirty = true
+	_, err := w.bw.Write(rec)
+	return err
 }
 
 // sync pushes buffered records to disk.
@@ -74,11 +90,7 @@ func (w *walFile) sync() error {
 }
 
 func (w *walFile) close() error {
-	err := w.sync()
-	if cerr := w.f.Close(); err == nil {
-		err = cerr
-	}
-	return err
+	return errors.Join(w.sync(), w.f.Close())
 }
 
 // listWAL returns this writer's log files, oldest first.

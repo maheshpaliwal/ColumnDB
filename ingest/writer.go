@@ -69,6 +69,10 @@ type Writer struct {
 	syncWaiters []chan error
 	closed      bool
 
+	// ctx bounds the background flushes; it ends when the writer closes.
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	flushMu sync.Mutex // one flush at a time
 	kick    chan struct{}
 	stop    chan struct{}
@@ -122,7 +126,7 @@ func New(ctx context.Context, st objstore.Store, table string, opts Options) (*W
 		for _, s := range seqs {
 			path := walName(opts.WALDir, table, opts.ID, s)
 			if s <= m.Applied[opts.ID] {
-				os.Remove(path)
+				w.report(removeFile(path))
 				continue
 			}
 			cols, rows, err := readWAL(path, w.schema)
@@ -130,7 +134,7 @@ func New(ctx context.Context, st objstore.Store, table string, opts Options) (*W
 				return nil, err
 			}
 			if rows == 0 {
-				os.Remove(path)
+				w.report(removeFile(path))
 				continue
 			}
 			w.pending = append(w.pending, &batch{seq: s, cols: cols, rows: rows, walPath: path})
@@ -144,6 +148,7 @@ func New(ctx context.Context, st objstore.Store, table string, opts Options) (*W
 	if len(w.pending) > 0 {
 		w.kick <- struct{}{}
 	}
+	w.ctx, w.cancel = context.WithCancel(context.Background())
 	w.wg.Add(1)
 	go w.flushLoop()
 	if opts.WALDir != "" {
@@ -250,38 +255,36 @@ func (w *Writer) add(row []any, committed, synced chan error) error {
 			return fmt.Errorf("ingest: column %q is %s, got %T", f.Name, f.Type, row[i])
 		}
 	}
-	rec := w.walBuf[:0]
+	// Log the row before buffering it, so no row is in memory without being
+	// in the log.
+	if w.wal != nil {
+		rec := w.walBuf[:0]
+		for i, f := range w.schema {
+			switch f.Type {
+			case segment.Int64:
+				rec = appendInt(rec, toInt(row[i]))
+			case segment.Float64:
+				rec = appendFloat(rec, toFloat(row[i]))
+			default:
+				rec = appendString(rec, row[i].(string))
+			}
+		}
+		w.walBuf = rec
+		if err := w.wal.append(rec); err != nil {
+			w.walErr = fmt.Errorf("ingest: write-ahead log: %w", err)
+			return w.walErr
+		}
+	}
 	for i := range w.schema {
 		c := &w.cur.cols[i]
 		switch c.Type {
 		case segment.Int64:
-			v, ok := row[i].(int64)
-			if !ok {
-				v = int64(row[i].(int))
-			}
-			c.Ints = append(c.Ints, v)
-			rec = appendInt(rec, v)
+			c.Ints = append(c.Ints, toInt(row[i]))
 		case segment.Float64:
-			var v float64
-			switch x := row[i].(type) {
-			case float64:
-				v = x
-			case int:
-				v = float64(x)
-			case int64:
-				v = float64(x)
-			}
-			c.Floats = append(c.Floats, v)
-			rec = appendFloat(rec, v)
+			c.Floats = append(c.Floats, toFloat(row[i]))
 		default:
-			v := row[i].(string)
-			c.Strs = append(c.Strs, v)
-			rec = appendString(rec, v)
+			c.Strs = append(c.Strs, row[i].(string))
 		}
-	}
-	w.walBuf = rec
-	if w.wal != nil {
-		w.wal.append(rec)
 	}
 	w.cur.rows++
 	w.buffered++
@@ -317,7 +320,11 @@ func (w *Writer) flushLoop() {
 		case <-t.C:
 		case <-w.kick:
 		}
-		w.report(w.Flush(context.Background()))
+		err := w.Flush(w.ctx)
+		if w.ctx.Err() != nil {
+			return // closing: Close commits what is left
+		}
+		w.report(err)
 	}
 }
 
@@ -364,19 +371,9 @@ func (w *Writer) Flush(ctx context.Context) error {
 	defer w.flushMu.Unlock()
 
 	w.mu.Lock()
-	var sealErr error
-	if w.cur.rows > 0 {
-		// Seal the current batch: its log must be complete on disk before
-		// anything else, then new writes go to the next batch and log.
-		sealErr = w.syncLocked()
-		if w.wal != nil {
-			w.wal.f.Close()
-		}
-		w.pending = append(w.pending, w.cur)
-		if err := w.startBatch(w.cur.seq + 1); sealErr == nil {
-			sealErr = err
-		}
-	}
+	// A failure to seal the log does not stop the batches from being
+	// committed; it is reported once they are.
+	errs := []error{w.sealLocked()}
 	todo := append([]*batch(nil), w.pending...)
 	w.mu.Unlock()
 
@@ -385,23 +382,42 @@ func (w *Writer) Flush(ctx context.Context) error {
 			SegRows: w.opts.SegRows, Writer: w.opts.ID, Seq: b.seq,
 		})
 		if err != nil {
-			return err
+			return errors.Join(append(errs, err)...)
 		}
 		w.mu.Lock()
 		w.pending = w.pending[1:]
 		w.buffered -= b.rows
 		w.mu.Unlock()
+		// Tell the owner first, then the callers waiting on this batch: a
+		// caller released by WriteSync must already see its rows in queries.
+		if w.opts.OnCommit != nil {
+			w.opts.OnCommit()
+		}
 		for _, ch := range b.waiters {
 			ch <- nil
 		}
 		if b.walPath != "" {
-			os.Remove(b.walPath)
-		}
-		if w.opts.OnCommit != nil {
-			w.opts.OnCommit()
+			// A leftover log is skipped on the next start, so this cannot
+			// lose or repeat rows.
+			errs = append(errs, removeFile(b.walPath))
 		}
 	}
-	return sealErr
+	return errors.Join(errs...)
+}
+
+// sealLocked ends the current batch: its log is forced to disk and closed,
+// the batch joins the commit queue, and new writes go to a fresh batch and
+// log. Called with mu held.
+func (w *Writer) sealLocked() error {
+	if w.cur.rows == 0 {
+		return nil
+	}
+	err := w.syncLocked()
+	if w.wal != nil {
+		err = errors.Join(err, w.wal.close())
+	}
+	w.pending = append(w.pending, w.cur)
+	return errors.Join(err, w.startBatch(w.cur.seq+1))
 }
 
 // Close stops the background work and commits what is left. If the final
@@ -415,17 +431,36 @@ func (w *Writer) Close(ctx context.Context) error {
 	w.closed = true
 	w.mu.Unlock()
 	close(w.stop)
+	w.cancel()
 	w.wg.Wait()
 	err := w.Flush(ctx)
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.wal != nil {
-		w.wal.close()
-		if w.cur.rows == 0 {
-			os.Remove(w.wal.path)
-		}
-		w.wal = nil
+	if w.wal == nil {
+		return err
 	}
+	err = errors.Join(err, w.wal.close())
+	if w.cur.rows == 0 {
+		err = errors.Join(err, removeFile(w.wal.path))
+	}
+	w.wal = nil
 	return err
+}
+
+func toInt(v any) int64 {
+	if x, ok := v.(int64); ok {
+		return x
+	}
+	return int64(v.(int))
+}
+
+func toFloat(v any) float64 {
+	switch x := v.(type) {
+	case float64:
+		return x
+	case int64:
+		return float64(x)
+	}
+	return float64(v.(int))
 }

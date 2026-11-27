@@ -76,18 +76,24 @@ func (l *Latency) wait(ctx context.Context, n int) error {
 
 func (l *Latency) Get(ctx context.Context, key string) ([]byte, string, error) {
 	b, etag, err := l.Store.Get(ctx, key)
-	if werr := l.wait(ctx, len(b)); werr != nil {
-		return nil, "", werr
+	if err != nil {
+		return nil, "", err
 	}
-	return b, etag, err
+	if err := l.wait(ctx, len(b)); err != nil {
+		return nil, "", err
+	}
+	return b, etag, nil
 }
 
 func (l *Latency) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
 	b, err := l.Store.GetRange(ctx, key, off, n)
-	if werr := l.wait(ctx, len(b)); werr != nil {
-		return nil, werr
+	if err != nil {
+		return nil, err
 	}
-	return b, err
+	if err := l.wait(ctx, len(b)); err != nil {
+		return nil, err
+	}
+	return b, nil
 }
 
 func (l *Latency) Put(ctx context.Context, key string, data []byte) (string, error) {

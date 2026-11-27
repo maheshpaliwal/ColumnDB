@@ -72,10 +72,12 @@ func (f *FS) GetRange(_ context.Context, key string, off, n int64) ([]byte, erro
 	if err != nil {
 		return nil, notFound(err)
 	}
-	defer file.Close()
 	buf := make([]byte, n)
 	got, err := file.ReadAt(buf, off)
-	if err != nil && err != io.EOF {
+	if err == io.EOF {
+		err = nil // the range ran past the end; return what there is
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
 		return nil, err
 	}
 	return buf[:got], nil
@@ -119,25 +121,30 @@ func writeAtomic(path string, data []byte) error {
 	if err != nil {
 		return err
 	}
-	defer os.Remove(tmp.Name()) // no-op after a successful rename
-	if _, err = tmp.Write(data); err == nil {
-		err = tmp.Sync()
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		return err
+	if err := writeAndSync(tmp, data); err != nil {
+		return errors.Join(err, os.Remove(tmp.Name()))
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
-		return err
+		return errors.Join(err, os.Remove(tmp.Name()))
 	}
+	return syncDir(dir)
+}
+
+func writeAndSync(f *os.File, data []byte) error {
+	_, err := f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	return errors.Join(err, f.Close())
+}
+
+// syncDir makes a rename or a new file name in dir durable.
+func syncDir(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return errors.Join(d.Sync(), d.Close())
 }
 
 func (f *FS) List(_ context.Context, prefix string) ([]string, error) {
