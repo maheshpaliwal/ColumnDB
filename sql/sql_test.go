@@ -187,7 +187,10 @@ func TestRun(t *testing.T) {
 			}
 		}
 	}
-	stmt, _ := Parse("select * from ev order by nope")
+	stmt, err := Parse("select * from ev order by nope")
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
 	if _, err := stmt.Run(ctx, eng); err == nil || !strings.Contains(err.Error(), "not a column") {
 		t.Errorf("ORDER BY on an unknown column: %v", err)
 	}

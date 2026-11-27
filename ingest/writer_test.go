@@ -34,6 +34,27 @@ func setup(t testing.TB, st objstore.Store, opts Options) *Writer {
 	return w
 }
 
+func mustWrite(t *testing.T, w *Writer, row ...any) {
+	t.Helper()
+	if err := w.Write(row...); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+}
+
+func appendToFile(t *testing.T, path string, data []byte) {
+	t.Helper()
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		t.Fatalf("append to %s: %v", path, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close %s: %v", path, err)
+	}
+}
+
 func state(t testing.TB, st objstore.Store) (rows int64, segments int) {
 	t.Helper()
 	m, _, err := catalog.Load(context.Background(), st, "ev")
@@ -83,7 +104,7 @@ func TestWindowBatchesRows(t *testing.T) {
 	if err := w.Write(1, "x"); err == nil {
 		t.Error("short row accepted")
 	}
-	w.Write(10000, "pick", 1.0)
+	mustWrite(t, w, 10000, "pick", 1.0)
 	if err := w.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +121,7 @@ func TestMaxRowsFlushesEarly(t *testing.T) {
 	w := setup(t, st, Options{Window: time.Hour, MaxRows: 100})
 	defer w.Close(context.Background())
 	for i := range 100 {
-		w.Write(i, "pick", 1.0)
+		mustWrite(t, w, i, "pick", 1.0)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -132,7 +153,7 @@ func TestFailedFlushKeepsRows(t *testing.T) {
 	w := setup(t, st, Options{Window: 20 * time.Millisecond, OnError: func(error) { failures.Add(1) }})
 	st.left.Store(2)
 	for i := range 50 {
-		w.Write(i, "pick", 1.0)
+		mustWrite(t, w, i, "pick", 1.0)
 	}
 	if err := w.WriteSync(ctx, 50, "pick", 1.0); err != nil {
 		t.Fatal(err)
@@ -158,7 +179,9 @@ func BenchmarkWrite(b *testing.B) {
 	events := []string{"putaway", "pick", "audit", "transfer"}
 	b.ResetTimer()
 	for i := range b.N {
-		w.Write(i, events[i%4], float64(i%1000)/10)
+		if err := w.Write(i, events[i%4], float64(i%1000)/10); err != nil {
+			b.Fatal(err)
+		}
 	}
 	if err := w.Close(context.Background()); err != nil {
 		b.Fatal(err)
@@ -195,23 +218,22 @@ func TestWALRecoversBufferedRowsAfterCrash(t *testing.T) {
 		t.Fatalf("%d rows committed before the crash", rows)
 	}
 	// A crash can also leave half a record at the end of the log.
-	f, _ := os.OpenFile(walName(dir, "ev", "w0", 1), os.O_WRONLY|os.O_APPEND, 0o644)
-	f.Write([]byte{30, 1, 2, 3})
-	f.Close()
+	appendToFile(t, walName(dir, "ev", "w0", 1), []byte{30, 1, 2, 3})
 
 	w2, err := New(ctx, st, "ev", Options{Window: time.Hour, WALDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	w2.Write(101, "audit", 2.0)
+	mustWrite(t, w2, 101, "audit", 2.0)
 	if err := w2.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if n, sum := rowsAndSum(t, st); n != 102 || sum != 101*102/2 {
 		t.Errorf("after recovery: %d rows, sum %d; want 102 rows, sum %d", n, sum, 101*102/2)
 	}
-	if left, _ := listWAL(dir, "ev", "w0"); len(left) != 0 {
-		t.Errorf("log files left after a clean close: %v", left)
+	left, err := listWAL(dir, "ev", "w0")
+	if err != nil || len(left) != 0 {
+		t.Errorf("log files left after a clean close: %v, %v", left, err)
 	}
 	// The abandoned writer still holds the same batch. Committing it now
 	// must be a no-op, not a duplicate.
@@ -242,7 +264,9 @@ func TestWALLeftoverOfCommittedBatchIsNotReplayed(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Crash between the commit and the log delete: the log is still there.
-	os.WriteFile(path, saved, 0o644)
+	if err := os.WriteFile(path, saved, 0o644); err != nil {
+		t.Fatalf("restore the log file: %v", err)
+	}
 	w2, err := New(ctx, st, "ev", Options{Window: time.Hour, WALDir: dir})
 	if err != nil {
 		t.Fatal(err)
@@ -275,12 +299,12 @@ func TestRetryAfterLostResponseDoesNotDuplicate(t *testing.T) {
 	w := setup(t, st, Options{Window: time.Hour})
 	st.left.Store(1)
 	for i := range 30 {
-		w.Write(i, "pick", 1.0)
+		mustWrite(t, w, i, "pick", 1.0)
 	}
 	if err := w.Flush(ctx); err == nil {
 		t.Fatal("flush reported success despite the lost response")
 	}
-	w.Write(30, "pick", 1.0)
+	mustWrite(t, w, 30, "pick", 1.0)
 	if err := w.Close(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -295,7 +319,9 @@ func BenchmarkWriteWAL(b *testing.B) {
 	events := []string{"putaway", "pick", "audit", "transfer"}
 	b.ResetTimer()
 	for i := range b.N {
-		w.Write(i, events[i%4], float64(i%1000)/10)
+		if err := w.Write(i, events[i%4], float64(i%1000)/10); err != nil {
+			b.Fatal(err)
+		}
 	}
 	if err := w.Close(context.Background()); err != nil {
 		b.Fatal(err)

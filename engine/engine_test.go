@@ -41,6 +41,24 @@ func testCols(ids []int) []segment.Column {
 	return cols
 }
 
+func newDisk(t *testing.T) *objstore.FS {
+	t.Helper()
+	disk, err := objstore.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatalf("open a disk store: %v", err)
+	}
+	return disk
+}
+
+func mustLoad(t *testing.T, st objstore.Store, table string) *catalog.Manifest {
+	t.Helper()
+	m, _, err := catalog.Load(context.Background(), st, table)
+	if err != nil {
+		t.Fatalf("load manifest of %s: %v", table, err)
+	}
+	return m
+}
+
 func newTable(t *testing.T, opts catalog.Options) (*Engine, *objstore.Metered) {
 	t.Helper()
 	ctx := context.Background()
@@ -237,7 +255,9 @@ func (s *slowOnce) GetRange(ctx context.Context, key string, off, n int64) ([]by
 func TestHedgedRead(t *testing.T) {
 	ctx := context.Background()
 	mem := objstore.NewMem()
-	mem.Put(ctx, "k", []byte("hello world"))
+	if _, err := mem.Put(ctx, "k", []byte("hello world")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
 	h := &objstore.Hedged{Store: &slowOnce{Store: mem}, After: 20 * time.Millisecond}
 	start := time.Now()
 	b, err := h.GetRange(ctx, "k", 6, 5)
@@ -327,7 +347,7 @@ func (f *failing) Get(ctx context.Context, key string) ([]byte, string, error) {
 func TestTieredSurvivesLosingTheLocalDisk(t *testing.T) {
 	ctx := context.Background()
 	backup := &failing{Store: objstore.NewMem()}
-	disk1, _ := objstore.NewFS(t.TempDir())
+	disk1 := newDisk(t)
 	st := &objstore.Tiered{Local: disk1, Backup: backup}
 	if err := catalog.Create(ctx, st, "ev", schema, catalog.Options{SortKey: "ts"}); err != nil {
 		t.Fatal(err)
@@ -355,13 +375,13 @@ func TestTieredSurvivesLosingTheLocalDisk(t *testing.T) {
 		t.Error("append succeeded although the backup refused it")
 	}
 	backup.fail = false
-	if m, _, _ := catalog.Load(ctx, st, "ev"); m.Rows != 20000 {
+	if m := mustLoad(t, st, "ev"); m.Rows != 20000 {
 		t.Errorf("failed append left %d rows visible", m.Rows)
 	}
 
 	// The disk is lost. A new empty disk gives the same answers, refilled
 	// from the backup, and can take writes.
-	disk2, _ := objstore.NewFS(t.TempDir())
+	disk2 := newDisk(t)
 	st2 := &objstore.Tiered{Local: disk2, Backup: backup}
 	got, err := (&Engine{Store: st2}).Run(ctx, q)
 	if err != nil || !reflect.DeepEqual(got.Rows, want.Rows) {
@@ -370,19 +390,20 @@ func TestTieredSurvivesLosingTheLocalDisk(t *testing.T) {
 	if err := catalog.Append(ctx, st2, "ev", testCols([]int{20007}), 0); err != nil {
 		t.Fatal(err)
 	}
-	if m, _, _ := catalog.Load(ctx, st2, "ev"); m.Rows != 20001 {
+	if m := mustLoad(t, st2, "ev"); m.Rows != 20001 {
 		t.Errorf("after refill and append: %d rows", m.Rows)
 	}
 
 	// Restore warms a third disk completely; a second run copies nothing.
-	disk3, _ := objstore.NewFS(t.TempDir())
+	disk3 := newDisk(t)
 	st3 := &objstore.Tiered{Local: disk3, Backup: backup}
 	n, err := st3.Restore(ctx, "tables/ev/")
 	if err != nil || n != 6 { // manifest + 4 segments + 1 appended segment
 		t.Errorf("restore copied %d objects, %v", n, err)
 	}
-	if n, _ := st3.Restore(ctx, "tables/ev/"); n != 0 {
-		t.Errorf("second restore copied %d objects", n)
+	n, err = st3.Restore(ctx, "tables/ev/")
+	if err != nil || n != 0 {
+		t.Errorf("second restore copied %d objects, %v", n, err)
 	}
 }
 
@@ -451,8 +472,11 @@ func TestRollupsGiveTheSameAnswers(t *testing.T) {
 	}
 	q := Query{Table: "rolled", GroupBy: []string{"event"}, Aggs: allAggs}
 	got, err := e.Run(ctx, q)
+	if err != nil {
+		t.Fatalf("query the compacted table: %v", err)
+	}
 	q.Table = "raw"
-	want, _ := e.Run(ctx, q)
+	want, err := e.Run(ctx, q)
 	if err != nil || !reflect.DeepEqual(got.Rows, want.Rows) || got.Stats.SegmentsFromRollup != got.Stats.SegmentsScanned || got.Stats.SegmentsScanned >= 10 {
 		t.Errorf("after compaction: %v, stats %+v, err %v", got.Rows, got.Stats, err)
 	}
@@ -462,8 +486,10 @@ func TestRollupsGiveTheSameAnswers(t *testing.T) {
 	if err := catalog.Create(ctx, st, "wide", schema, catalog.Options{Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"ts"}, Measures: []string{"qty"}}}}); err != nil {
 		t.Fatal(err)
 	}
-	catalog.Append(ctx, st, "wide", testCols([]int{1, 2, 3, 4, 5, 6}), 0)
-	if m, _, _ := catalog.Load(ctx, st, "wide"); len(m.Segments) != 1 || len(m.Segments[0].Rollups) != 0 {
+	if err := catalog.Append(ctx, st, "wide", testCols([]int{1, 2, 3, 4, 5, 6}), 0); err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	if m := mustLoad(t, st, "wide"); len(m.Segments) != 1 || len(m.Segments[0].Rollups) != 0 {
 		t.Errorf("useless rollup was stored: %+v", m.Segments)
 	}
 	if err := catalog.Create(ctx, st, "bad", schema, catalog.Options{Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"price"}}}}); err == nil {

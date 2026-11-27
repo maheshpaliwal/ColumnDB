@@ -55,7 +55,10 @@ func TestS3Conformance(t *testing.T) {
 func TestLocalDiskWithS3Backup(t *testing.T) {
 	ctx := context.Background()
 	backup := newStore(t)
-	disk1, _ := objstore.NewFS(t.TempDir())
+	disk1, err := objstore.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatalf("open a disk store: %v", err)
+	}
 	st := &objstore.Tiered{Local: disk1, Backup: backup}
 
 	schema := segment.Schema{
@@ -101,7 +104,10 @@ func TestLocalDiskWithS3Backup(t *testing.T) {
 	}
 
 	// Lose the disk. A new one refills from S3 and answers the same.
-	disk2, _ := objstore.NewFS(t.TempDir())
+	disk2, err := objstore.NewFS(t.TempDir())
+	if err != nil {
+		t.Fatalf("open a disk store: %v", err)
+	}
 	st2 := &objstore.Tiered{Local: disk2, Backup: backup}
 	n, err := st2.Restore(ctx, "tables/ev/")
 	if err != nil || n != len(keys) {

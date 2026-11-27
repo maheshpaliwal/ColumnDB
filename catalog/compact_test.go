@@ -45,6 +45,24 @@ func load(t *testing.T, st objstore.Store, opts catalog.Options, batches, rows i
 	}
 }
 
+func mustLoad(t *testing.T, st objstore.Store) *catalog.Manifest {
+	t.Helper()
+	m, _, err := catalog.Load(context.Background(), st, "ev")
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	return m
+}
+
+func segmentFiles(t *testing.T, st objstore.Store) []string {
+	t.Helper()
+	keys, err := st.List(context.Background(), "tables/ev/seg/")
+	if err != nil {
+		t.Fatalf("list segment files: %v", err)
+	}
+	return keys
+}
+
 func queries(t *testing.T, st objstore.Store) [][][]any {
 	t.Helper()
 	var out [][][]any
@@ -79,7 +97,7 @@ func TestCompact(t *testing.T) {
 	if err != nil || stats != (catalog.CompactStats{Merged: 12, Created: 1}) {
 		t.Fatalf("compact: %+v, %v", stats, err)
 	}
-	m, _, _ := catalog.Load(ctx, st, "ev")
+	m := mustLoad(t, st)
 	if len(m.Segments) != 1 || m.Rows != 12000 || m.Segments[0].Rows != 12000 || !m.Segments[0].Sorted || len(m.Garbage) != 12 {
 		t.Fatalf("manifest after compaction: %d segments, %d rows, %d garbage", len(m.Segments), m.Rows, len(m.Garbage))
 	}
@@ -92,7 +110,7 @@ func TestCompact(t *testing.T) {
 	}
 	// Replaced files stay for the grace period, for queries still using
 	// the old manifest.
-	if keys, _ := st.List(ctx, "tables/ev/seg/"); len(keys) != 13 {
+	if keys := segmentFiles(t, st); len(keys) != 13 {
 		t.Errorf("%d segment files right after compaction, want 13", len(keys))
 	}
 
@@ -102,8 +120,8 @@ func TestCompact(t *testing.T) {
 	if err != nil || stats != (catalog.CompactStats{Deleted: 12}) {
 		t.Fatalf("second compact: %+v, %v", stats, err)
 	}
-	m, _, _ = catalog.Load(ctx, st, "ev")
-	if keys, _ := st.List(ctx, "tables/ev/seg/"); len(keys) != 1 || len(m.Garbage) != 0 {
+	m = mustLoad(t, st)
+	if keys := segmentFiles(t, st); len(keys) != 1 || len(m.Garbage) != 0 {
 		t.Errorf("after cleanup: %d files, %d garbage entries", len(keys), len(m.Garbage))
 	}
 	if after := queries(t, st); !reflect.DeepEqual(after, before) {
@@ -116,7 +134,7 @@ func TestCompactKeepsShardsAndSplitsLargeOutput(t *testing.T) {
 	st := objstore.NewMem()
 	load(t, st, catalog.Options{SortKey: "ts", PartitionKey: "outlet", Partitions: 4}, 10, 800)
 	before := queries(t, st)
-	m, _, _ := catalog.Load(ctx, st, "ev")
+	m := mustLoad(t, st)
 	rowsPerShard := map[int]int{}
 	for _, s := range m.Segments {
 		rowsPerShard[s.Partition] += s.Rows
@@ -126,7 +144,7 @@ func TestCompactKeepsShardsAndSplitsLargeOutput(t *testing.T) {
 	if _, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{TargetRows: 1500, MinSegments: 4}); err != nil {
 		t.Fatal(err)
 	}
-	m, _, _ = catalog.Load(ctx, st, "ev")
+	m = mustLoad(t, st)
 	got := map[int]int{}
 	for _, s := range m.Segments {
 		got[s.Partition] += s.Rows

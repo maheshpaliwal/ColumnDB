@@ -25,7 +25,10 @@ func TestStores(t *testing.T) {
 
 	// Data written through one FS is there for the next one (a restart),
 	// and keys cannot escape the root.
-	again, _ := objstore.NewFS(dir)
+	again, err := objstore.NewFS(dir)
+	if err != nil {
+		t.Fatalf("reopen the store: %v", err)
+	}
 	if data, _, err := again.Get(context.Background(), "a/x"); err != nil || string(data) != "v2" {
 		t.Errorf("after reopen: %q %v", data, err)
 	}
