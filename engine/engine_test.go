@@ -558,3 +558,98 @@ func TestLimitsAndCancellation(t *testing.T) {
 		t.Errorf("cancelled query: %v", err)
 	}
 }
+
+func TestOrderBy(t *testing.T) {
+	e, st := newTable(t, catalog.Options{SortKey: "ts"}) // 10 sorted segments of 5000 rows
+	ctx := context.Background()
+	ints := func(vals ...int) [][]any {
+		rows := make([][]any, len(vals))
+		for i, v := range vals {
+			rows[i] = []any{int64(v)}
+		}
+		return rows
+	}
+	cases := []struct {
+		name     string
+		q        Query
+		want     [][]any
+		segments int // segments read; 0 = do not check
+	}{
+		{
+			name:     "latest rows read only the newest segment",
+			q:        Query{Select: []string{"ts"}, OrderBy: []Order{{Col: "ts", Desc: true}}, Limit: 5},
+			want:     ints(49999, 49998, 49997, 49996, 49995),
+			segments: 1,
+		},
+		{
+			name:     "earliest rows with a filter",
+			q:        Query{Select: []string{"ts"}, Where: []Pred{{Col: "outlet", Op: Eq, Val: 7}}, OrderBy: []Order{{Col: "ts"}}, Limit: 3},
+			want:     ints(7, 57, 107),
+			segments: 1,
+		},
+		{
+			name:     "limit spanning two segments",
+			q:        Query{Select: []string{"ts"}, Where: []Pred{{Col: "ts", Op: Lt, Val: 45002}}, OrderBy: []Order{{Col: "ts", Desc: true}}, Limit: 4},
+			want:     ints(45001, 45000, 44999, 44998),
+			segments: 3, // batches of 1 then 2
+		},
+		{
+			name: "order by a column that is not the sort key, with a tie-break",
+			q:    Query{Select: []string{"ts"}, OrderBy: []Order{{Col: "qty", Desc: true}, {Col: "ts"}}, Limit: 4},
+			want: ints(6, 13, 20, 27),
+		},
+		{
+			name: "order column not selected, string order",
+			q:    Query{Select: []string{"ts"}, OrderBy: []Order{{Col: "event"}, {Col: "ts"}}, Limit: 2},
+			want: ints(2, 5), // "audit" rows
+		},
+		{
+			name: "no limit",
+			q:    Query{Select: []string{"ts"}, Where: []Pred{{Col: "ts", Op: Lt, Val: 8}}, OrderBy: []Order{{Col: "qty", Desc: true}, {Col: "ts", Desc: true}}},
+			want: ints(6, 5, 4, 3, 2, 1, 7, 0), // qty = ts % 7
+		},
+		{
+			name: "fewer rows than the limit",
+			q:    Query{Select: []string{"ts"}, Where: []Pred{{Col: "ts", Op: Ge, Val: 49998}}, OrderBy: []Order{{Col: "ts"}}, Limit: 10},
+			want: ints(49998, 49999),
+		},
+	}
+	for _, c := range cases {
+		c.q.Table = "ev"
+		res, err := e.Run(ctx, c.q)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		if !reflect.DeepEqual(res.Rows, c.want) {
+			t.Errorf("%s:\n got %v\nwant %v", c.name, res.Rows, c.want)
+		}
+		if c.segments > 0 && res.Stats.SegmentsScanned != c.segments {
+			t.Errorf("%s: read %d segments, want %d", c.name, res.Stats.SegmentsScanned, c.segments)
+		}
+	}
+
+	// "Latest rows" costs the manifest and one segment read.
+	before := st.Gets.Load()
+	if _, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, OrderBy: []Order{{Col: "ts", Desc: true}}, Limit: 100}); err != nil {
+		t.Fatalf("latest 100: %v", err)
+	}
+	if gets := st.Gets.Load() - before; gets != 2 {
+		t.Errorf("latest 100 made %d reads, want 2", gets)
+	}
+
+	// The result cap applies to what is returned, not to what matches.
+	e.MaxRows = 1000
+	if res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts"}, OrderBy: []Order{{Col: "qty"}}, Limit: 1000}); err != nil || len(res.Rows) != 1000 {
+		t.Errorf("ordered with a limit at the cap: %v", err)
+	}
+	if _, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts"}, OrderBy: []Order{{Col: "qty"}}}); !errors.Is(err, ErrBadQuery) {
+		t.Errorf("ordered without a limit over the cap: %v", err)
+	}
+	if _, err := e.Run(ctx, Query{Table: "ev", GroupBy: []string{"event"}, Aggs: []Agg{{Func: Count}}, OrderBy: []Order{{Col: "event"}}}); !errors.Is(err, ErrBadQuery) {
+		t.Errorf("OrderBy on an aggregate: %v", err)
+	}
+	if _, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts"}, OrderBy: []Order{{Col: "nope"}}}); !errors.Is(err, ErrBadQuery) {
+		t.Errorf("OrderBy on an unknown column: %v", err)
+	}
+}

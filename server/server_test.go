@@ -277,10 +277,12 @@ func TestQueryLimits(t *testing.T) {
 	if status := h.call(http.MethodPost, "/query", "select * from events", &out); status != http.StatusBadRequest || !strings.Contains(out.Error, "more than 2 rows") {
 		t.Errorf("unbounded query: status %d, %q", status, out.Error)
 	}
-	// ORDER BY has to see every matching row before it can cut to the
-	// limit, so three matching rows are over a cap of two.
-	if status := h.call(http.MethodPost, "/query", "select ts from events order by ts desc limit 2", &out); status != http.StatusBadRequest {
-		t.Errorf("order by over the cap: status %d, %q", status, out.Error)
+	// ORDER BY with a LIMIT inside the cap is fine however many rows match.
+	if got := h.query("select ts from events order by ts desc limit 2"); !reflect.DeepEqual(got.Rows, [][]any{{3.0}, {2.0}}) {
+		t.Errorf("latest two: %v", got.Rows)
+	}
+	if status := h.call(http.MethodPost, "/query", "select ts from events order by ts desc", &out); status != http.StatusBadRequest {
+		t.Errorf("order by without a limit, over the cap: status %d, %q", status, out.Error)
 	}
 	if got := h.query("select ts from events limit 2"); len(got.Rows) != 2 {
 		t.Errorf("limit 2: %v", got.Rows)

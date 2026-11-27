@@ -57,6 +57,17 @@ func TestParse(t *testing.T) {
 			},
 		},
 		{
+			name: "a row query's order and limit go to the engine",
+			sql:  "select event, ts as t from ev where qty = 1 order by t desc, 1 limit 3",
+			want: engine.Query{
+				Table:   "ev",
+				Select:  []string{"event", "ts"},
+				Where:   []engine.Pred{{Col: "qty", Op: engine.Eq, Val: int64(1)}},
+				OrderBy: []engine.Order{{Col: "ts", Desc: true}, {Col: "event"}},
+				Limit:   3,
+			},
+		},
+		{
 			name: "order by keeps the limit out of the engine",
 			sql:  "select event, max(ts) from ev group by event order by max(ts) desc limit 2",
 			want: engine.Query{Table: "ev", GroupBy: []string{"event"}, Aggs: []engine.Agg{{Func: engine.Max, Col: "ts"}}},
@@ -191,7 +202,7 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if _, err := stmt.Run(ctx, eng); err == nil || !strings.Contains(err.Error(), "not a column") {
+	if _, err := stmt.Run(ctx, eng); err == nil || !strings.Contains(err.Error(), "unknown column") {
 		t.Errorf("ORDER BY on an unknown column: %v", err)
 	}
 }

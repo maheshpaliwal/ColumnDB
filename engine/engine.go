@@ -80,6 +80,9 @@ type Query struct {
 	Where   []Pred
 	GroupBy []string
 	Aggs    []Agg
+	// OrderBy sorts a row query. With a Limit only the best rows are kept,
+	// and segments that cannot hold any of them are not read.
+	OrderBy []Order
 	Limit   int
 }
 
@@ -209,6 +212,10 @@ type plan struct {
 	// collected counts the rows a row query has claimed so far, across the
 	// segments being scanned in parallel.
 	collected atomic.Int64
+	order     []planOrder
+	// sortKeyIdx is the table sort key's position in need, or -1 when the
+	// query does not use it.
+	sortKeyIdx int
 }
 
 // reserve claims up to n of the rows still allowed under limit and returns
@@ -289,7 +296,21 @@ func newPlan(m *catalog.Manifest, q Query) (*plan, error) {
 			}
 			p.out = append(p.out, i)
 		}
+		for _, o := range q.OrderBy {
+			i, err := p.col(m.Schema, o.Col)
+			if err != nil {
+				return nil, err
+			}
+			p.order = append(p.order, planOrder{idx: i, desc: o.Desc})
+		}
+		p.sortKeyIdx = -1
+		if i, ok := p.idx[m.SortKey]; ok && p.types[i] != segment.Float64 {
+			p.sortKeyIdx = i
+		}
 		return p, nil
+	}
+	if len(q.OrderBy) > 0 {
+		return nil, fmt.Errorf("engine: OrderBy applies to row queries; sort aggregate results after the query")
 	}
 	if len(q.Select) > 0 {
 		return nil, fmt.Errorf("engine: Select cannot be combined with GroupBy or Aggs")
@@ -374,6 +395,16 @@ func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 		return res, nil
 	}
 	res.Stats.SegmentsScanned = len(segs)
+	if len(p.order) > 0 {
+		if err := e.runOrdered(ctx, p, segs, res); err != nil {
+			return nil, err
+		}
+		res.Stats.Elapsed = time.Since(start)
+		if e.results != nil {
+			e.results.put(rkey, res)
+		}
+		return res, nil
+	}
 
 	parts := make([]*part, len(segs))
 	par := e.Parallel
@@ -431,6 +462,7 @@ func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 type part struct {
 	scanned, matched int64
 	rollup           bool
+	ordered          []orderedRow
 	groups           map[string]*group
 	rows             [][]any
 }
@@ -447,9 +479,45 @@ func (e *Engine) scan(ctx context.Context, s *segment.Meta, p *plan) (*part, err
 	if rp, rm := p.rollupFor(s); rp != nil {
 		return e.scanRollup(ctx, rm, rp, p)
 	}
-	cols, err := e.fetch(ctx, s, p.need)
+	sl, err := e.selectRows(ctx, s, p)
 	if err != nil {
 		return nil, err
+	}
+	cols, sel := sl.cols, sl.rows
+	pt := &part{scanned: sl.scanned, matched: int64(len(sel))}
+	if p.isAgg {
+		pt.groups = p.aggregate(cols, sel)
+		return pt, nil
+	}
+	if p.limit > 0 {
+		sel = sel[:p.reserve(len(sel))]
+	} else if n := p.collected.Add(int64(len(sel))); e.MaxRows > 0 && n > int64(e.MaxRows) {
+		return nil, tooManyRows(e.MaxRows)
+	}
+	pt.rows = make([][]any, len(sel))
+	for k, r := range sel {
+		row := make([]any, len(p.out))
+		for j, ci := range p.out {
+			row[j] = value(&cols[ci], int(r))
+		}
+		pt.rows[k] = row
+	}
+	return pt, nil
+}
+
+// selection is the outcome of filtering one segment.
+type selection struct {
+	cols    []segment.Column
+	rows    []int32 // indexes of the rows that passed, ascending
+	scanned int64   // rows the filters had to look at
+}
+
+// selectRows reads the needed columns of one segment and applies the
+// query's filters.
+func (e *Engine) selectRows(ctx context.Context, s *segment.Meta, p *plan) (selection, error) {
+	cols, err := e.fetch(ctx, s, p.need)
+	if err != nil {
+		return selection{}, err
 	}
 	// In a sorted segment, filters on the sort key pick out one contiguous
 	// run of rows by binary search; only that run is looked at further.
@@ -480,25 +548,7 @@ func (e *Engine) scan(ctx context.Context, s *segment.Meta, p *plan) (*part, err
 		sel = pr.apply(&cols[pr.idx], sel, first)
 		first = false
 	}
-	pt := &part{scanned: int64(hi - lo), matched: int64(len(sel))}
-	if p.isAgg {
-		pt.groups = p.aggregate(cols, sel)
-		return pt, nil
-	}
-	if p.limit > 0 {
-		sel = sel[:p.reserve(len(sel))]
-	} else if n := p.collected.Add(int64(len(sel))); e.MaxRows > 0 && n > int64(e.MaxRows) {
-		return nil, tooManyRows(e.MaxRows)
-	}
-	pt.rows = make([][]any, len(sel))
-	for k, r := range sel {
-		row := make([]any, len(p.out))
-		for j, ci := range p.out {
-			row[j] = value(&cols[ci], int(r))
-		}
-		pt.rows[k] = row
-	}
-	return pt, nil
+	return selection{cols: cols, rows: sel, scanned: int64(hi - lo)}, nil
 }
 
 // fetch reads and decodes the named columns of one segment, merging nearby

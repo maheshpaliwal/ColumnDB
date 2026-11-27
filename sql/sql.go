@@ -478,12 +478,33 @@ func Parse(text string) (*Statement, error) {
 			st.order[i].ordinal = idx + 1
 		}
 	}
-	// With ORDER BY the limit applies after sorting, so the engine must
-	// return everything.
-	if len(st.order) == 0 {
+	// Without ORDER BY the engine applies the limit. For a row query it can
+	// also do the ordering, which lets it skip segments. Otherwise (an
+	// aggregate, or SELECT * ordered by position) the limit applies after
+	// sorting here, so the engine must return everything.
+	if len(st.order) == 0 || !hasAgg && st.pushOrder(items, star) {
 		st.Query.Limit = st.limit
 	}
 	return st, nil
+}
+
+// pushOrder hands the ORDER BY of a row query to the engine. It reports
+// false, changing nothing, when an order key cannot be named as a column.
+func (s *Statement) pushOrder(items []item, star bool) bool {
+	orders := make([]engine.Order, len(s.order))
+	for i, o := range s.order {
+		switch {
+		case !star:
+			orders[i] = engine.Order{Col: items[o.ordinal-1].col, Desc: o.desc}
+		case o.ordinal > 0:
+			return false // a position in SELECT * is only known once the table is read
+		default:
+			orders[i] = engine.Order{Col: o.name, Desc: o.desc}
+		}
+	}
+	s.Query.OrderBy = orders
+	s.order = nil
+	return true
 }
 
 // Run executes the statement and returns the result with columns in SELECT
