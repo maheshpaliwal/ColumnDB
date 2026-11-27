@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"sync"
@@ -651,5 +652,38 @@ func TestOrderBy(t *testing.T) {
 	}
 	if _, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts"}, OrderBy: []Order{{Col: "nope"}}}); !errors.Is(err, ErrBadQuery) {
 		t.Errorf("OrderBy on an unknown column: %v", err)
+	}
+}
+
+func TestResultCacheIsBounded(t *testing.T) {
+	result := func(rows int) *Result { return &Result{Rows: make([][]any, rows)} }
+	c := &resultCache{max: 3, m: map[string]*Result{}}
+
+	c.put("big", result(maxCachedResultRows+1))
+	if c.get("big") != nil || c.rows != 0 {
+		t.Errorf("an oversized result was cached (%d rows held)", c.rows)
+	}
+	c.put("a", result(10))
+	c.put("a", result(999)) // same key again: the first stays, the count does not grow
+	c.put("b", result(20))
+	c.put("c", result(30))
+	if c.get("a") == nil || len(c.get("a").Rows) != 10 || c.rows != 60 {
+		t.Errorf("three small results: %d rows held, want 60", c.rows)
+	}
+	c.put("d", result(5)) // over the entry limit: start again
+	if c.get("a") != nil || c.get("d") == nil || c.rows != 5 {
+		t.Errorf("after the entry limit: %d rows held, a cached=%v", c.rows, c.get("a") != nil)
+	}
+
+	// The row budget empties the cache before it can be exceeded.
+	c = &resultCache{max: 1 << 30, m: map[string]*Result{}}
+	for i := range resultCacheRowBudget/maxCachedResultRows + 5 {
+		c.put(fmt.Sprint(i), result(maxCachedResultRows))
+		if c.rows > resultCacheRowBudget {
+			t.Fatalf("cache holds %d rows, over the budget of %d", c.rows, resultCacheRowBudget)
+		}
+	}
+	if len(c.m) != 5 {
+		t.Errorf("%d entries after passing the budget, want 5", len(c.m))
 	}
 }

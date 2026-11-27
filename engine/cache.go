@@ -72,13 +72,23 @@ func colSize(c *segment.Column) int64 {
 	return n
 }
 
+const (
+	// A result with more rows than this is not cached: it is expensive to
+	// hold and unlikely to be asked for again unchanged.
+	maxCachedResultRows = 10_000
+	// The cache as a whole holds at most this many rows.
+	resultCacheRowBudget = 1_000_000
+)
+
 // resultCache keeps finished results keyed by table, manifest version and
 // query. A table's contents only change when its manifest version changes
-// (once per write window), so a hit is exact, not approximately fresh.
+// (once per write window), so a hit is exact, not approximately fresh. It is
+// bounded both by entry count and by the total rows it holds.
 type resultCache struct {
-	mu  sync.Mutex
-	max int
-	m   map[string]*Result
+	mu   sync.Mutex
+	max  int
+	rows int
+	m    map[string]*Result
 }
 
 func (c *resultCache) get(key string) *Result {
@@ -88,10 +98,18 @@ func (c *resultCache) get(key string) *Result {
 }
 
 func (c *resultCache) put(key string, r *Result) {
+	if len(r.Rows) > maxCachedResultRows {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.m) >= c.max {
+	if _, ok := c.m[key]; ok {
+		return
+	}
+	if len(c.m) >= c.max || c.rows+len(r.Rows) > resultCacheRowBudget {
 		clear(c.m) // also drops entries for old manifest versions
+		c.rows = 0
 	}
 	c.m[key] = r
+	c.rows += len(r.Rows)
 }
