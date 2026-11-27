@@ -124,9 +124,9 @@ type group struct {
 }
 
 // aggregate groups the selected rows of one segment.
-func (p *plan) aggregate(cols []segment.Column, sel []int32) map[string]*group {
+func (p *plan) aggregate(cols []segment.Column, sel []int32) (map[string]*group, error) {
 	if g := p.aggregateDense(cols, sel); g != nil {
-		return g
+		return g, nil
 	}
 	groups := map[string]*group{}
 	var cur *group
@@ -153,6 +153,11 @@ func (p *plan) aggregate(cols []segment.Column, sel []int32) map[string]*group {
 				}
 			}
 			g, ok := groups[string(buf)] // no allocation on a hit
+			if !ok && p.groupCap > 0 && len(groups) >= p.groupCap {
+				// Refuse now, before more memory goes into groups that the
+				// result cap would reject anyway.
+				return nil, tooManyRows(p.groupCap)
+			}
 			if !ok {
 				g = &group{key: make([]any, len(p.group)), st: make([]aggState, len(p.aggs))}
 				for k, gi := range p.group {
@@ -166,7 +171,7 @@ func (p *plan) aggregate(cols []segment.Column, sel []int32) map[string]*group {
 			cur.st[k].add(p.aggs[k], cols, r)
 		}
 	}
-	return groups
+	return groups, nil
 }
 
 // finish merges per-segment groups and renders result rows, ordered by the

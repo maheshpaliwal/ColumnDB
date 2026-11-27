@@ -212,7 +212,9 @@ type plan struct {
 	// collected counts the rows a row query has claimed so far, across the
 	// segments being scanned in parallel.
 	collected atomic.Int64
-	order     []planOrder
+	// groupCap, when set, is the most groups one segment may produce.
+	groupCap int
+	order    []planOrder
 	// sortKeyIdx is the table sort key's position in need, or -1 when the
 	// query does not use it.
 	sortKeyIdx int
@@ -371,6 +373,11 @@ func (e *Engine) Run(ctx context.Context, q Query) (*Result, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrBadQuery, err)
 	}
+	if p.isAgg && p.limit == 0 {
+		// With a LIMIT the groups are cut down after sorting, so only an
+		// unlimited aggregate is refused for having too many.
+		p.groupCap = e.MaxRows
+	}
 	res := &Result{}
 	res.Stats.SegmentsTotal = len(m.Segments)
 
@@ -486,8 +493,8 @@ func (e *Engine) scan(ctx context.Context, s *segment.Meta, p *plan) (*part, err
 	cols, sel := sl.cols, sl.rows
 	pt := &part{scanned: sl.scanned, matched: int64(len(sel))}
 	if p.isAgg {
-		pt.groups = p.aggregate(cols, sel)
-		return pt, nil
+		pt.groups, err = p.aggregate(cols, sel)
+		return pt, err
 	}
 	if p.limit > 0 {
 		sel = sel[:p.reserve(len(sel))]
