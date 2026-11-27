@@ -148,3 +148,69 @@ func TestCompactKeepsShardsAndSplitsLargeOutput(t *testing.T) {
 		t.Errorf("shard query after compaction: %v, %+v, %v", res.Rows, res.Stats, err)
 	}
 }
+
+func TestRetentionDropsOnlyFullyExpiredSegments(t *testing.T) {
+	ctx := context.Background()
+	st := objstore.NewMem()
+	keep := catalog.Retention{Column: "ts", Unit: catalog.UnitMillis, KeepSeconds: 3600}
+	if err := catalog.Create(ctx, st, "ev", schema, catalog.Options{SortKey: "ts", Retention: &keep}); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	now := time.Now().UnixMilli()
+	hour := int64(time.Hour / time.Millisecond)
+	// One batch per start time; each batch becomes one segment of 3 rows
+	// spaced a minute apart.
+	starts := []int64{
+		now - 5*hour,        // fully expired
+		now - 3*hour,        // fully expired
+		now - hour - 60_000, // oldest row expired, newest still inside: kept whole
+		now - 10*60_000,     // recent
+	}
+	for _, start := range starts {
+		cols := []segment.Column{{Type: segment.Int64}, {Type: segment.Int64}, {Type: segment.String}, {Type: segment.Float64}}
+		for r := range int64(3) {
+			cols[0].Ints = append(cols[0].Ints, start+r*60_000)
+			cols[1].Ints = append(cols[1].Ints, r)
+			cols[2].Strs = append(cols[2].Strs, "pick")
+			cols[3].Floats = append(cols[3].Floats, 1)
+		}
+		if err := catalog.Append(ctx, st, "ev", cols, 0); err != nil {
+			t.Fatalf("append: %v", err)
+		}
+	}
+
+	stats, err := catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100})
+	if err != nil || stats != (catalog.CompactStats{Expired: 2}) {
+		t.Fatalf("compact: %+v, %v", stats, err)
+	}
+	m, _, err := catalog.Load(ctx, st, "ev")
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	if m.Rows != 6 || len(m.Segments) != 2 || len(m.Garbage) != 2 {
+		t.Errorf("after retention: %d rows, %d segments, %d garbage; want 6, 2, 2", m.Rows, len(m.Segments), len(m.Garbage))
+	}
+	res, err := (&engine.Engine{Store: st}).Run(ctx, engine.Query{Table: "ev", Aggs: []engine.Agg{{Func: engine.Count, Col: "ts"}, {Func: engine.Min, Col: "ts"}}})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if want := []any{int64(6), now - hour - 60_000}; !reflect.DeepEqual(res.Rows[0], want) {
+		t.Errorf("query after retention: %v, want %v", res.Rows[0], want)
+	}
+	// A second pass finds nothing more to expire.
+	stats, err = catalog.Compact(ctx, st, "ev", catalog.CompactOptions{MinSegments: 100})
+	if err != nil || stats != (catalog.CompactStats{}) {
+		t.Errorf("second compact: %+v, %v", stats, err)
+	}
+
+	bad := []catalog.Retention{
+		{Column: "event", Unit: catalog.UnitSeconds, KeepSeconds: 60},
+		{Column: "ts", Unit: "minutes", KeepSeconds: 60},
+		{Column: "ts", Unit: catalog.UnitSeconds},
+	}
+	for _, r := range bad {
+		if err := catalog.Create(ctx, st, "bad", schema, catalog.Options{Retention: &r}); err == nil {
+			t.Errorf("retention %+v was accepted", r)
+		}
+	}
+}

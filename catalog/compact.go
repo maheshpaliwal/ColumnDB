@@ -26,7 +26,8 @@ type CompactOptions struct {
 type CompactStats struct {
 	Merged  int // small segments replaced
 	Created int // segments written in their place
-	Deleted int // replaced files removed after the grace period
+	Deleted int // replaced or expired files removed after the grace period
+	Expired int // segments dropped by the table's retention
 }
 
 // Compact merges each shard's small segments into large sorted ones. The
@@ -46,6 +47,11 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 		opts.Grace = time.Minute
 	}
 	var stats CompactStats
+	var err error
+	stats.Expired, err = expire(ctx, st, table, time.Now())
+	if err != nil {
+		return stats, err
+	}
 	m, _, err := Load(ctx, st, table)
 	if err != nil {
 		return stats, err
@@ -120,6 +126,42 @@ func Compact(ctx context.Context, st objstore.Store, table string, opts CompactO
 	return stats, nil
 }
 
+// errNoChange is returned by an update function that has nothing to write.
+var errNoChange = errors.New("no change")
+
+// expire applies the table's retention: segments whose newest row is older
+// than the cutoff leave the manifest and are queued for deletion. A segment
+// with any row still inside the retention period is kept whole.
+func expire(ctx context.Context, st objstore.Store, table string, now time.Time) (int, error) {
+	dropped := 0
+	err := update(ctx, st, table, func(cur *Manifest) error {
+		dropped = 0
+		if cur.Retention == nil {
+			return errNoChange
+		}
+		cutoff := cur.Retention.cutoff(now)
+		var kept []segment.Meta
+		for _, s := range cur.Segments {
+			cm, ok := s.Column(cur.Retention.Column)
+			if !ok || !cm.HasStats || cm.MaxI >= cutoff {
+				kept = append(kept, s)
+				continue
+			}
+			dropped++
+			cur.Rows -= int64(s.Rows)
+			for _, key := range segmentKeys(s) {
+				cur.Garbage = append(cur.Garbage, Garbage{Key: key, At: now.Unix()})
+			}
+		}
+		if dropped == 0 {
+			return errNoChange
+		}
+		cur.Segments = kept
+		return nil
+	})
+	return dropped, err
+}
+
 // update applies fn to the manifest with a compare-and-swap retry loop.
 func update(ctx context.Context, st objstore.Store, table string, fn func(*Manifest) error) error {
 	for range 20 {
@@ -127,7 +169,11 @@ func update(ctx context.Context, st objstore.Store, table string, fn func(*Manif
 		if err != nil {
 			return err
 		}
-		if err := fn(cur); err != nil {
+		err = fn(cur)
+		if errors.Is(err, errNoChange) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
 		cur.Version++

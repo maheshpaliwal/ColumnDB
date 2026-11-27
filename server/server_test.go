@@ -169,6 +169,7 @@ func TestErrors(t *testing.T) {
 		{name: "bad table name", method: http.MethodPost, path: "/tables", body: `{"name": "../x", "columns": [{"name": "a", "type": "int64"}]}`, status: http.StatusBadRequest, want: "must match"},
 		{name: "bad column type", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "date"}]}`, status: http.StatusBadRequest, want: "not int64"},
 		{name: "bad sort key", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "int64"}], "sort_key": "b"}`, status: http.StatusBadRequest, want: "sort key"},
+		{name: "bad retention", method: http.MethodPost, path: "/tables", body: `{"name": "t", "columns": [{"name": "a", "type": "string"}], "retention": {"column": "a", "unit": "s", "keep_seconds": 60}}`, status: http.StatusBadRequest, want: "must be an int64 column"},
 		{name: "sql syntax", method: http.MethodPost, path: "/query", body: "select from events", status: http.StatusBadRequest, want: "expected a column"},
 		{name: "unknown table", method: http.MethodPost, path: "/query", body: "select * from nope", status: http.StatusNotFound, want: "not found"},
 		{name: "unknown column", method: http.MethodPost, path: "/query", body: "select nope from events", status: http.StatusBadRequest, want: "unknown column"},

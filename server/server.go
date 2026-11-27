@@ -176,6 +176,8 @@ type tableRequest struct {
 	PartitionKey string           `json:"partition_key"`
 	Partitions   int              `json:"partitions"`
 	Rollups      []catalog.Rollup `json:"rollups"`
+	// Retention is optional: absent means data is kept for ever.
+	Retention *catalog.Retention `json:"retention,omitempty"`
 }
 
 type tableResponse struct {
@@ -300,6 +302,7 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	}
 	err = catalog.Create(r.Context(), s.st, req.Name, schema, catalog.Options{
 		SortKey: req.SortKey, PartitionKey: req.PartitionKey, Partitions: req.Partitions, Rollups: req.Rollups,
+		Retention: req.Retention,
 	})
 	switch {
 	case errors.Is(err, catalog.ErrExists):
@@ -325,6 +328,7 @@ func (s *Server) handleTableNamed(w http.ResponseWriter, r *http.Request, name s
 	resp := tableResponse{
 		tableRequest: tableRequest{
 			Name: m.Table, SortKey: m.SortKey, PartitionKey: m.PartitionKey, Partitions: m.Partitions, Rollups: m.Rollups,
+			Retention: m.Retention,
 		},
 		Rows: m.Rows, Segments: len(m.Segments), Version: m.Version,
 	}
@@ -494,7 +498,7 @@ func (s *Server) compactAll(ctx context.Context) {
 		}
 		if stats != (catalog.CompactStats{}) {
 			s.eng.Invalidate(table)
-			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted)
+			s.log.Info("compaction", "table", table, "merged", stats.Merged, "created", stats.Created, "deleted", stats.Deleted, "expired", stats.Expired)
 		}
 	}
 }

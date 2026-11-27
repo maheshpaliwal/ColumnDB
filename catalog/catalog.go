@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"golang.org/x/sync/errgroup"
 
@@ -32,8 +33,9 @@ type Manifest struct {
 	Rows         int64          `json:"rows"`
 	Segments     []segment.Meta `json:"segments"`
 	// Applied is the highest batch sequence committed by each writer.
-	Applied map[string]int64 `json:"applied,omitempty"`
-	Rollups []Rollup         `json:"rollups,omitempty"`
+	Applied   map[string]int64 `json:"applied,omitempty"`
+	Rollups   []Rollup         `json:"rollups,omitempty"`
+	Retention *Retention       `json:"retention,omitempty"`
 	// Garbage lists segment files that compaction replaced. They are
 	// deleted only after a grace period, so queries that started on an
 	// older manifest can still finish.
@@ -54,6 +56,45 @@ type Options struct {
 	Partitions   int
 	// Rollups are built for every segment written from now on.
 	Rollups []Rollup
+	// Retention, when set, drops old data during compaction.
+	Retention *Retention
+}
+
+// Retention drops whole segments once every row in them is older than Keep.
+// Age is read from Column, an int64 column holding a Unix time.
+type Retention struct {
+	Column string `json:"column"`
+	// Unit of the column's values: "s" for seconds or "ms" for milliseconds.
+	Unit        string `json:"unit"`
+	KeepSeconds int64  `json:"keep_seconds"`
+}
+
+const (
+	UnitSeconds = "s"
+	UnitMillis  = "ms"
+)
+
+func (r *Retention) validate(schema segment.Schema) error {
+	i := schema.Index(r.Column)
+	if i < 0 || schema[i].Type != segment.Int64 {
+		return fmt.Errorf("catalog: retention column %q must be an int64 column", r.Column)
+	}
+	if r.Unit != UnitSeconds && r.Unit != UnitMillis {
+		return fmt.Errorf("catalog: retention unit %q must be %q or %q", r.Unit, UnitSeconds, UnitMillis)
+	}
+	if r.KeepSeconds <= 0 {
+		return fmt.Errorf("catalog: retention keep_seconds must be positive")
+	}
+	return nil
+}
+
+// cutoff is the smallest column value still kept at time now.
+func (r *Retention) cutoff(now time.Time) int64 {
+	c := now.Unix() - r.KeepSeconds
+	if r.Unit == UnitMillis {
+		c *= 1000
+	}
+	return c
 }
 
 // maxUploads bounds concurrent segment uploads in one append.
@@ -101,9 +142,15 @@ func Create(ctx context.Context, st objstore.Store, table string, schema segment
 	if err := validateRollups(schema, opts.Rollups); err != nil {
 		return err
 	}
+	if opts.Retention != nil {
+		if err := opts.Retention.validate(schema); err != nil {
+			return err
+		}
+	}
 	data, err := json.Marshal(Manifest{
 		Table: table, Schema: schema, SortKey: opts.SortKey,
 		PartitionKey: opts.PartitionKey, Partitions: opts.Partitions, Rollups: opts.Rollups,
+		Retention: opts.Retention,
 	})
 	if err != nil {
 		return err
