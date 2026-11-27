@@ -1,0 +1,472 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"math/rand/v2"
+	"reflect"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"coldb/catalog"
+	"coldb/objstore"
+	"coldb/segment"
+)
+
+var (
+	events = []string{"putaway", "pick", "audit"}
+	schema = segment.Schema{
+		{Name: "ts", Type: segment.Int64},
+		{Name: "outlet", Type: segment.Int64},
+		{Name: "event", Type: segment.String},
+		{Name: "qty", Type: segment.Int64},
+		{Name: "price", Type: segment.Float64},
+	}
+)
+
+const testRows = 50_000
+
+// Row i has ts=i, outlet=i%50, event=events[i%3], qty=i%7, price=(i%11)/2.
+func testCols(ids []int) []segment.Column {
+	cols := []segment.Column{{Type: segment.Int64}, {Type: segment.Int64}, {Type: segment.String}, {Type: segment.Int64}, {Type: segment.Float64}}
+	for _, i := range ids {
+		cols[0].Ints = append(cols[0].Ints, int64(i))
+		cols[1].Ints = append(cols[1].Ints, int64(i%50))
+		cols[2].Strs = append(cols[2].Strs, events[i%3])
+		cols[3].Ints = append(cols[3].Ints, int64(i%7))
+		cols[4].Floats = append(cols[4].Floats, float64(i%11)/2)
+	}
+	return cols
+}
+
+func newTable(t *testing.T, opts catalog.Options) (*Engine, *objstore.Metered) {
+	t.Helper()
+	ctx := context.Background()
+	st := &objstore.Metered{Store: objstore.NewMem()}
+	if err := catalog.Create(ctx, st, "ev", schema, opts); err != nil {
+		t.Fatal(err)
+	}
+	ids := rand.New(rand.NewPCG(7, 7)).Perm(testRows) // unsorted input
+	if err := catalog.Append(ctx, st, "ev", testCols(ids), 5000); err != nil {
+		t.Fatal(err)
+	}
+	return &Engine{Store: st}, st
+}
+
+func TestAggregateWithPruning(t *testing.T) {
+	e, _ := newTable(t, catalog.Options{SortKey: "ts"})
+	res, err := e.Run(context.Background(), Query{
+		Table:   "ev",
+		Where:   []Pred{{"ts", Ge, 10000}, {"ts", Lt, 12000}, {"outlet", Eq, 7}},
+		GroupBy: []string{"event"},
+		Aggs:    []Agg{{Sum, "qty"}, {Count, ""}, {Avg, "price"}, {Min, "ts"}, {Max, "ts"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type acc struct {
+		sum, n, lo, hi int64
+		price          float64
+	}
+	want := map[string]*acc{}
+	for i := 10000; i < 12000; i++ {
+		if i%50 != 7 {
+			continue
+		}
+		a := want[events[i%3]]
+		if a == nil {
+			a = &acc{lo: int64(i)}
+			want[events[i%3]] = a
+		}
+		a.sum, a.n, a.hi, a.price = a.sum+int64(i%7), a.n+1, int64(i), a.price+float64(i%11)/2
+	}
+	if len(res.Rows) != len(want) {
+		t.Fatalf("got %d groups, want %d", len(res.Rows), len(want))
+	}
+	for _, row := range res.Rows {
+		a := want[row[0].(string)]
+		exp := []any{row[0], a.sum, a.n, a.price / float64(a.n), a.lo, a.hi}
+		if !reflect.DeepEqual(row, exp) {
+			t.Errorf("row %v, want %v", row, exp)
+		}
+	}
+	// The ts range is found by binary search: only its 2000 rows are looked at.
+	if res.Stats.RowsScanned != 2000 || res.Stats.RowsMatched != 40 {
+		t.Errorf("sorted range: scanned %d rows, matched %d; want 2000 and 40", res.Stats.RowsScanned, res.Stats.RowsMatched)
+	}
+	if res.Rows[0][0] != "audit" || res.Stats.SegmentsTotal != 10 || res.Stats.SegmentsScanned != 1 {
+		t.Errorf("order or pruning wrong: first=%v stats=%+v", res.Rows[0][0], res.Stats)
+	}
+}
+
+func TestSelectLimitAndPredicates(t *testing.T) {
+	e, _ := newTable(t, catalog.Options{SortKey: "ts"})
+	ctx := context.Background()
+	res, err := e.Run(ctx, Query{Table: "ev", Select: []string{"ts", "event"}, Where: []Pred{{"event", Eq, "pick"}}, Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for k, row := range res.Rows {
+		if row[0] != int64(1+3*k) || row[1] != "pick" {
+			t.Errorf("row %d = %v", k, row)
+		}
+	}
+	if len(res.Rows) != 10 {
+		t.Errorf("got %d rows, want 10", len(res.Rows))
+	}
+
+	count := func(where ...Pred) int64 {
+		res, err := e.Run(ctx, Query{Table: "ev", Where: where, Aggs: []Agg{{Count, ""}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Rows[0][0].(int64)
+	}
+	brute := func(match func(i int) bool) (n int64) {
+		for i := range testRows {
+			if match(i) {
+				n++
+			}
+		}
+		return n
+	}
+	checks := []struct {
+		name  string
+		got   int64
+		match func(i int) bool
+	}{
+		{"ne", count(Pred{"event", Ne, "pick"}), func(i int) bool { return i%3 != 1 }},
+		{"string range", count(Pred{"event", Gt, "b"}, Pred{"event", Le, "pick"}), func(i int) bool { return i%3 == 1 }},
+		{"float", count(Pred{"price", Ge, 2.5}, Pred{"qty", Lt, 3}), func(i int) bool { return i%11 >= 5 && i%7 < 3 }},
+		{"none", count(Pred{"ts", Gt, testRows}), func(int) bool { return false }},
+	}
+	for _, c := range checks {
+		if want := brute(c.match); c.got != want {
+			t.Errorf("%s: count %d, want %d", c.name, c.got, want)
+		}
+	}
+	if _, err := e.Run(ctx, Query{Table: "ev", Where: []Pred{{"ts", Eq, "x"}}}); err == nil {
+		t.Error("type mismatch in predicate was accepted")
+	}
+}
+
+func TestCountStarReadsOnlyManifest(t *testing.T) {
+	e, st := newTable(t, catalog.Options{SortKey: "ts"})
+	before := st.Gets.Load()
+	res, err := e.Run(context.Background(), Query{Table: "ev", Aggs: []Agg{{Count, ""}}})
+	if err != nil || res.Rows[0][0] != int64(testRows) {
+		t.Fatalf("count(*) = %v, %v", res, err)
+	}
+	if gets := st.Gets.Load() - before; gets != 1 {
+		t.Errorf("count(*) made %d GETs, want 1 (the manifest)", gets)
+	}
+}
+
+func TestShardPruning(t *testing.T) {
+	e, _ := newTable(t, catalog.Options{SortKey: "ts", PartitionKey: "outlet", Partitions: 8})
+	res, err := e.Run(context.Background(), Query{
+		Table: "ev", Where: []Pred{{"outlet", Eq, 7}}, Aggs: []Agg{{Count, ""}, {Sum, "qty"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n, sum int64
+	for i := 7; i < testRows; i += 50 {
+		n, sum = n+1, sum+int64(i%7)
+	}
+	if res.Rows[0][0] != n || res.Rows[0][1] != sum {
+		t.Errorf("got %v, want [%d %d]", res.Rows[0], n, sum)
+	}
+	// 50 outlets over 8 shards: one shard holds a fraction of the segments.
+	if s := res.Stats; s.SegmentsScanned == 0 || s.SegmentsScanned*4 > s.SegmentsTotal {
+		t.Errorf("shard pruning scanned %d of %d segments", s.SegmentsScanned, s.SegmentsTotal)
+	}
+}
+
+func TestConcurrentAppends(t *testing.T) {
+	ctx := context.Background()
+	st := objstore.NewMem()
+	if err := catalog.Create(ctx, st, "ev", schema, catalog.Options{SortKey: "ts"}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ids := make([]int, 100)
+			for i := range ids {
+				ids[i] = w*100 + i
+			}
+			if err := catalog.Append(ctx, st, "ev", testCols(ids), 0); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	m, _, err := catalog.Load(ctx, st, "ev")
+	if err != nil || m.Rows != 800 || len(m.Segments) != 8 || m.Version != 8 {
+		t.Errorf("manifest after concurrent appends: %+v, %v", m, err)
+	}
+	if err := catalog.Create(ctx, st, "ev", schema, catalog.Options{}); err == nil {
+		t.Error("creating an existing table succeeded")
+	}
+}
+
+// slowOnce delays only the first ranged read.
+type slowOnce struct {
+	objstore.Store
+	once sync.Once
+}
+
+func (s *slowOnce) GetRange(ctx context.Context, key string, off, n int64) ([]byte, error) {
+	slow := false
+	s.once.Do(func() { slow = true })
+	if slow {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return s.Store.GetRange(ctx, key, off, n)
+}
+
+func TestHedgedRead(t *testing.T) {
+	ctx := context.Background()
+	mem := objstore.NewMem()
+	mem.Put(ctx, "k", []byte("hello world"))
+	h := &objstore.Hedged{Store: &slowOnce{Store: mem}, After: 20 * time.Millisecond}
+	start := time.Now()
+	b, err := h.GetRange(ctx, "k", 6, 5)
+	if err != nil || string(b) != "world" {
+		t.Fatalf("got %q, %v", b, err)
+	}
+	if d := time.Since(start); d > time.Second || h.Hedges.Load() != 1 {
+		t.Errorf("hedged read took %v with %d hedges", d, h.Hedges.Load())
+	}
+	if _, _, err := h.Get(ctx, "missing"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Errorf("missing key: %v", err)
+	}
+}
+
+func TestCaches(t *testing.T) {
+	e, st := newTable(t, catalog.Options{SortKey: "ts"})
+	e.CacheBytes, e.ManifestTTL, e.ResultCacheEntries = 64<<20, time.Minute, 100
+	ctx := context.Background()
+	q := func(outlet int) Query {
+		return Query{
+			Table: "ev", Where: []Pred{{"ts", Lt, 20000}, {"outlet", Eq, outlet}},
+			GroupBy: []string{"event"}, Aggs: []Agg{{Sum, "qty"}},
+		}
+	}
+	first, err := e.Run(ctx, q(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cold := st.Gets.Load()
+
+	// A different query over the same columns is served from the column
+	// cache: no requests to the store at all.
+	if _, err := e.Run(ctx, q(8)); err != nil {
+		t.Fatal(err)
+	}
+	// The same query again is served from the result cache.
+	again, err := e.Run(ctx, q(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gets := st.Gets.Load() - cold; gets != 0 {
+		t.Errorf("warm queries made %d GETs, want 0", gets)
+	}
+	if !again.Stats.ResultCached || first.Stats.ResultCached || !reflect.DeepEqual(again.Rows, first.Rows) {
+		t.Errorf("result cache: cached=%v rows equal=%v", again.Stats.ResultCached, reflect.DeepEqual(again.Rows, first.Rows))
+	}
+
+	// New data changes the manifest version, so once the manifest is
+	// re-read the old result is not reused.
+	if err := catalog.Append(ctx, st, "ev", testCols([]int{7, 57}), 0); err != nil {
+		t.Fatal(err)
+	}
+	e.ManifestTTL = time.Nanosecond
+	fresh, err := e.Run(ctx, q(7))
+	if err != nil || fresh.Stats.ResultCached || reflect.DeepEqual(fresh.Rows, first.Rows) {
+		t.Errorf("after append: cached=%v, rows unchanged=%v, err=%v", fresh.Stats.ResultCached, reflect.DeepEqual(fresh.Rows, first.Rows), err)
+	}
+
+	// A tiny budget evicts instead of growing.
+	small := newColCache(100)
+	small.put("a", segment.Column{Type: segment.Int64, Ints: make([]int64, 10)})
+	small.put("b", segment.Column{Type: segment.Int64, Ints: make([]int64, 10)})
+	if _, ok := small.get("a"); ok || small.size != 80 {
+		t.Errorf("eviction: size %d, a still cached=%v", small.size, ok)
+	}
+}
+
+// failing rejects every write and counts reads.
+type failing struct {
+	objstore.Store
+	fail  bool
+	reads atomic.Int64
+}
+
+func (f *failing) Put(ctx context.Context, key string, data []byte) (string, error) {
+	if f.fail {
+		return "", errors.New("backup unavailable")
+	}
+	return f.Store.Put(ctx, key, data)
+}
+
+func (f *failing) Get(ctx context.Context, key string) ([]byte, string, error) {
+	f.reads.Add(1)
+	return f.Store.Get(ctx, key)
+}
+
+func TestTieredSurvivesLosingTheLocalDisk(t *testing.T) {
+	ctx := context.Background()
+	backup := &failing{Store: objstore.NewMem()}
+	disk1, _ := objstore.NewFS(t.TempDir())
+	st := &objstore.Tiered{Local: disk1, Backup: backup}
+	if err := catalog.Create(ctx, st, "ev", schema, catalog.Options{SortKey: "ts"}); err != nil {
+		t.Fatal(err)
+	}
+	ids := make([]int, 20000)
+	for i := range ids {
+		ids[i] = i
+	}
+	if err := catalog.Append(ctx, st, "ev", testCols(ids), 5000); err != nil {
+		t.Fatal(err)
+	}
+	q := Query{Table: "ev", Where: []Pred{{"outlet", Eq, 7}}, GroupBy: []string{"event"}, Aggs: []Agg{{Sum, "qty"}, {Count, ""}}}
+	backup.reads.Store(0) // creating the table checks the backup once
+	want, err := (&Engine{Store: st}).Run(ctx, q)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := backup.reads.Load(); n != 0 {
+		t.Errorf("queries read the backup %d times; it must stay off the query path", n)
+	}
+
+	// A write the backup rejects must not become visible locally.
+	backup.fail = true
+	if err := catalog.Append(ctx, st, "ev", testCols([]int{7}), 0); err == nil {
+		t.Error("append succeeded although the backup refused it")
+	}
+	backup.fail = false
+	if m, _, _ := catalog.Load(ctx, st, "ev"); m.Rows != 20000 {
+		t.Errorf("failed append left %d rows visible", m.Rows)
+	}
+
+	// The disk is lost. A new empty disk gives the same answers, refilled
+	// from the backup, and can take writes.
+	disk2, _ := objstore.NewFS(t.TempDir())
+	st2 := &objstore.Tiered{Local: disk2, Backup: backup}
+	got, err := (&Engine{Store: st2}).Run(ctx, q)
+	if err != nil || !reflect.DeepEqual(got.Rows, want.Rows) {
+		t.Fatalf("after disk loss: %v, %v; want %v", got, err, want.Rows)
+	}
+	if err := catalog.Append(ctx, st2, "ev", testCols([]int{20007}), 0); err != nil {
+		t.Fatal(err)
+	}
+	if m, _, _ := catalog.Load(ctx, st2, "ev"); m.Rows != 20001 {
+		t.Errorf("after refill and append: %d rows", m.Rows)
+	}
+
+	// Restore warms a third disk completely; a second run copies nothing.
+	disk3, _ := objstore.NewFS(t.TempDir())
+	st3 := &objstore.Tiered{Local: disk3, Backup: backup}
+	n, err := st3.Restore(ctx, "tables/ev/")
+	if err != nil || n != 6 { // manifest + 4 segments + 1 appended segment
+		t.Errorf("restore copied %d objects, %v", n, err)
+	}
+	if n, _ := st3.Restore(ctx, "tables/ev/"); n != 0 {
+		t.Errorf("second restore copied %d objects", n)
+	}
+}
+
+func TestRollupsGiveTheSameAnswers(t *testing.T) {
+	ctx := context.Background()
+	st := &objstore.Metered{Store: objstore.NewMem()}
+	rollup := catalog.Rollup{Name: "by_event_outlet", Dims: []string{"event", "outlet"}, Measures: []string{"qty", "price"}}
+	for table, opts := range map[string]catalog.Options{
+		"raw":    {SortKey: "ts"},
+		"rolled": {SortKey: "ts", Rollups: []catalog.Rollup{rollup}},
+	} {
+		if err := catalog.Create(ctx, st, table, schema, opts); err != nil {
+			t.Fatal(err)
+		}
+		ids := rand.New(rand.NewPCG(7, 7)).Perm(testRows)
+		if err := catalog.Append(ctx, st, table, testCols(ids), 5000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &Engine{Store: st}
+	allAggs := []Agg{{Sum, "qty"}, {Count, ""}, {Avg, "price"}, {Min, "qty"}, {Max, "price"}, {Count, "qty"}, {Sum, "price"}}
+	cases := []struct {
+		name        string
+		q           Query
+		fromRollup  int
+		rollupsOnly bool
+	}{
+		{"no filter", Query{GroupBy: []string{"event"}, Aggs: allAggs}, 10, true},
+		{"no group", Query{Aggs: allAggs}, 10, true},
+		{"filter on a dimension", Query{Where: []Pred{{"outlet", Eq, 7}, {"event", Ne, "pick"}}, GroupBy: []string{"event", "outlet"}, Aggs: allAggs}, 10, true},
+		// ts is not a dimension. Segments fully inside the range use the
+		// rollup; the one cut by the range end is read raw.
+		{"time range", Query{Where: []Pred{{"ts", Ge, 5000}, {"ts", Lt, 22000}}, GroupBy: []string{"outlet"}, Aggs: allAggs}, 3, false},
+		{"group by a non-dimension", Query{Where: []Pred{{"ts", Lt, 30}}, GroupBy: []string{"ts"}, Aggs: []Agg{{Count, ""}}}, 0, false},
+		{"aggregate of a non-measure", Query{GroupBy: []string{"event"}, Aggs: []Agg{{Max, "ts"}}}, 0, false},
+		// Pruned by min/max before any rollup is read.
+		{"no matching rows", Query{Where: []Pred{{"outlet", Eq, 999}}, Aggs: allAggs}, 0, false},
+	}
+	for _, c := range cases {
+		c.q.Table = "raw"
+		want, err := e.Run(ctx, c.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.q.Table = "rolled"
+		got, err := e.Run(ctx, c.q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Rows, want.Rows) {
+			t.Errorf("%s: rollup answer differs\n got %v\nwant %v", c.name, got.Rows, want.Rows)
+		}
+		if got.Stats.SegmentsFromRollup != c.fromRollup || got.Stats.RowsMatched != want.Stats.RowsMatched {
+			t.Errorf("%s: %d segments from rollup (want %d), matched %d (want %d)",
+				c.name, got.Stats.SegmentsFromRollup, c.fromRollup, got.Stats.RowsMatched, want.Stats.RowsMatched)
+		}
+		// 3 events x 50 outlets = 150 rollup rows per 5000-row segment.
+		if c.rollupsOnly && got.Stats.RowsScanned != 1500 {
+			t.Errorf("%s: scanned %d rows, want 1500 rollup rows", c.name, got.Stats.RowsScanned)
+		}
+	}
+
+	// Compaction rebuilds rollups for the merged segments.
+	if _, err := catalog.Compact(ctx, st, "rolled", catalog.CompactOptions{TargetRows: 20000, MinSegments: 2}); err != nil {
+		t.Fatal(err)
+	}
+	q := Query{Table: "rolled", GroupBy: []string{"event"}, Aggs: allAggs}
+	got, err := e.Run(ctx, q)
+	q.Table = "raw"
+	want, _ := e.Run(ctx, q)
+	if err != nil || !reflect.DeepEqual(got.Rows, want.Rows) || got.Stats.SegmentsFromRollup != got.Stats.SegmentsScanned || got.Stats.SegmentsScanned >= 10 {
+		t.Errorf("after compaction: %v, stats %+v, err %v", got.Rows, got.Stats, err)
+	}
+
+	// A rollup that would not shrink the data is not stored, and a bad
+	// definition is rejected.
+	if err := catalog.Create(ctx, st, "wide", schema, catalog.Options{Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"ts"}, Measures: []string{"qty"}}}}); err != nil {
+		t.Fatal(err)
+	}
+	catalog.Append(ctx, st, "wide", testCols([]int{1, 2, 3, 4, 5, 6}), 0)
+	if m, _, _ := catalog.Load(ctx, st, "wide"); len(m.Segments) != 1 || len(m.Segments[0].Rollups) != 0 {
+		t.Errorf("useless rollup was stored: %+v", m.Segments)
+	}
+	if err := catalog.Create(ctx, st, "bad", schema, catalog.Options{Rollups: []catalog.Rollup{{Name: "r", Dims: []string{"price"}}}}); err == nil {
+		t.Error("rollup on a float dimension was accepted")
+	}
+}
